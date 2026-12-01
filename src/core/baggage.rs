@@ -245,19 +245,42 @@ mod tests {
         assert_eq!(baggage.byte_len(), "k".len() + "second".len());
     }
 
-    #[test]
-    fn baggage_replaces_a_value_at_the_total_limit() {
+    /// Five entries of a longest key and a longest value: 1920 bytes, 128 short of the total.
+    fn build_five_longest_entries() -> Baggage {
         let mut baggage = Baggage::new();
-        let value = "v".repeat(MAX_BAGGAGE_VALUE_BYTES);
         for position in 0..5 {
             baggage
-                .insert(format!("{position:0>MAX_BAGGAGE_KEY_BYTES$}"), value.clone())
-                .expect("fits");
+                .insert(format!("{position:0>128}"), "v".repeat(256))
+                .expect("the entry fits the total");
         }
+        baggage
+    }
+
+    #[test]
+    fn baggage_accepts_the_total_limit_and_refuses_one_byte_past_it() {
+        let mut baggage = build_five_longest_entries();
+
+        assert_eq!(baggage.insert("r", "v".repeat(127)), Ok(()));
+        assert_eq!(baggage.byte_len(), 2048);
+        let before = baggage.clone();
+        assert_eq!(baggage.insert("z", ""), Err(BaggageError::TooLarge { bytes: 2049 }));
+        assert_eq!(baggage, before);
+    }
+
+    /// A replacement is measured without the entry it replaces, so a map at the total can still
+    /// change a value for one as long.
+    #[test]
+    fn baggage_replaces_a_value_at_the_total_limit() {
+        let mut baggage = build_five_longest_entries();
+        baggage.insert("r", "v".repeat(127)).expect("2048 bytes is at the total");
+        let key = format!("{:0>128}", 0);
 
         baggage
-            .insert(format!("{:0>MAX_BAGGAGE_KEY_BYTES$}", 0), "short")
-            .expect("a replacement that shrinks the entry always fits");
+            .insert(key.as_str(), "w".repeat(256))
+            .expect("a value as long as the one it replaces fits");
+
+        assert_eq!(baggage.get(&key), Some("w".repeat(256).as_str()));
+        assert_eq!(baggage.byte_len(), 2048);
     }
 
     /// A map built from outside the crate passes the checks an entry inserted one at a time does,
@@ -297,14 +320,15 @@ mod tests {
         }
     }
 
-    /// What a baggage serializes to deserializes back to the same entries.
+    /// What a baggage serializes to deserializes back to the same entries, at the total as well:
+    /// the conversion accepts what `insert` accepts.
     #[test]
-    fn baggage_round_trips_through_json() {
-        let mut baggage = Baggage::new();
-        baggage.insert("k", "v").expect("fits");
+    fn baggage_round_trips_through_json_at_the_total_limit() {
+        let mut baggage = build_five_longest_entries();
         baggage
-            .insert("\u{fc}", two_byte_chars(128))
-            .expect("256 bytes is at the limit");
+            .insert("\u{fc}", two_byte_chars(63))
+            .expect("2048 bytes is at the total");
+        assert_eq!(baggage.byte_len(), 2048);
 
         let json = serde_json::to_string(&baggage).expect("a baggage serializes");
 
