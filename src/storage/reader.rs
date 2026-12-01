@@ -317,6 +317,15 @@ impl JobStateReader {
     }
 }
 
+// Written by hand rather than derived: the backend holds the store's credentials.
+impl std::fmt::Debug for JobStateReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobStateReader")
+            .field("state_object_keys", &self.state_object_keys)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One job a listing found, with every iteration of it the listing named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobListing {
@@ -761,6 +770,18 @@ mod tests {
         reader
             .read_iteration(&JobCode::new("job"), &build_iteration_1(), &CancellationToken::new())
             .await
+    }
+
+    /// Only the state prefix is shown: the backend holds the store's credentials, so it is left out
+    /// whole rather than trusted to hide them.
+    #[test]
+    fn debug_shows_the_state_prefix_and_leaves_the_store_out() {
+        let reader = build_reader_over(&Arc::new(Script::default()));
+
+        assert_eq!(
+            format!("{reader:?}"),
+            r#"JobStateReader { state_object_keys: StateObjectKeys { path_prefix: "jobs" }, .. }"#
+        );
     }
 
     /// A page the store refused with a status it clears on its own is asked for again, and only

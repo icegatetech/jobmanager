@@ -16,6 +16,7 @@ pub(crate) const DEFAULT_STATE_PREFIX: &str = "jobs";
 /// The one description of the key layout: [`JobPaths`] builds and parses the keys of its own codec
 /// through it, and a reader of the stored state, which meets objects of either codec under one
 /// prefix, uses it directly.
+#[derive(Debug)]
 pub(crate) struct StateObjectKeys {
     path_prefix: String,
 }
