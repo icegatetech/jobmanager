@@ -617,8 +617,12 @@ pub enum TaskCondition {
         attempts_left: u32,
     },
     /// Refused for good: its executor declared the refusal final, or the attempt budget is spent.
-    /// Such a task stays `Failed` once its maximum lifetime passes as well.
-    Failed,
+    /// Such a task stays `FailedForGood` once its maximum lifetime passes as well.
+    ///
+    /// A [`TaskStatus::Failed`] task reads this way only when its refusal ended it; one with
+    /// retries to spare reads as [`Self::RetryPending`], or as [`Self::PastLifetime`] once its
+    /// lifetime has passed.
+    FailedForGood,
     /// Ended without being run to a result, for the cause named.
     Skipped(SkipCause),
     /// Finished successfully.
@@ -989,7 +993,7 @@ impl Task {
             },
             TaskStatus::Failed if self.is_terminally_failed_at(now) => {
                 if self.is_refusal_final() {
-                    TaskCondition::Failed
+                    TaskCondition::FailedForGood
                 } else {
                     TaskCondition::PastLifetime
                 }
@@ -2148,7 +2152,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_task_at_its_budget_is_failed() {
+    fn failed_task_at_its_budget_is_failed_for_good() {
         let task = refused_task(
             5,
             5,
@@ -2156,13 +2160,13 @@ mod tests {
             judged_moment() - Duration::seconds(10),
         );
 
-        assert_eq!(task.condition(judged_moment()), TaskCondition::Failed);
+        assert_eq!(task.condition(judged_moment()), TaskCondition::FailedForGood);
     }
 
     /// A state no legal sequence reaches - a start never runs past the budget - but one a stored
     /// object can still hold; it must read as spent rather than wrap around.
     #[test]
-    fn failed_task_beyond_its_budget_is_failed() {
+    fn failed_task_beyond_its_budget_is_failed_for_good() {
         let task = refused_task(
             6,
             5,
@@ -2170,14 +2174,14 @@ mod tests {
             judged_moment() - Duration::seconds(10),
         );
 
-        assert_eq!(task.condition(judged_moment()), TaskCondition::Failed);
+        assert_eq!(task.condition(judged_moment()), TaskCondition::FailedForGood);
     }
 
     #[test]
-    fn failed_task_whose_retry_is_never_is_failed() {
+    fn failed_task_whose_retry_is_never_is_failed_for_good() {
         let task = refused_task(1, 5, TaskRetry::Never, judged_moment() - Duration::seconds(10));
 
-        assert_eq!(task.condition(judged_moment()), TaskCondition::Failed);
+        assert_eq!(task.condition(judged_moment()), TaskCondition::FailedForGood);
     }
 
     /// A refusal with retries to spare is ended by the lifetime alone, so the lifetime is the
@@ -2201,7 +2205,7 @@ mod tests {
     /// runs out afterwards - otherwise every refusal of a closed iteration would read as a lifetime
     /// overrun to whoever looks at it later.
     #[test]
-    fn a_final_refusal_stays_failed_past_the_lifetime() {
+    fn a_final_refusal_stays_failed_for_good_past_the_lifetime() {
         for (attempt, retry) in [(5, TaskRetry::WhileBudgetLasts), (1, TaskRetry::Never)] {
             let task = refused_task(attempt, 5, retry, judged_moment() - Duration::seconds(10));
             let moment = judged_moment() + Duration::seconds(21);
@@ -2212,7 +2216,7 @@ mod tests {
 
             assert_eq!(
                 task.condition(moment),
-                TaskCondition::Failed,
+                TaskCondition::FailedForGood,
                 "attempt {attempt}/5, retry {retry:?}"
             );
         }
