@@ -55,9 +55,9 @@ impl StateObjectKeys {
 
     /// What `key` names, or `None` when it is not a state object under this prefix.
     ///
-    /// A job code is one segment of its key - see [`JobCode::as_str`] - so a key nested deeper below
-    /// a job's prefix is not a state object of that job or of any other: what follows the code is
-    /// then no state object's name.
+    /// A job code is one segment of its key - the rule [`JobCode`] states - so a key nested deeper
+    /// below a job's prefix is not a state object of that job or of any other: what follows the
+    /// code is then no state object's name.
     pub(crate) fn parse_key<'a>(&self, key: &'a str) -> Option<StateObjectName<'a>> {
         let relative_key = key.strip_prefix(self.path_prefix.as_str())?.strip_prefix('/')?;
         let (job_code, file_name) = relative_key.split_once('/')?;

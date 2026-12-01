@@ -24,8 +24,8 @@ impl JobRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Other`] if `jobs` is empty, if any job code is empty, or if two
-    /// definitions share a code.
+    /// Returns [`Error::Other`] if `jobs` is empty, if any job code is empty or holds a `/` - a
+    /// code is one path segment, see [`JobCode`] - or if two definitions share a code.
     pub(crate) fn new(jobs: Vec<JobDefinition>) -> Result<Self, Error> {
         if jobs.is_empty() {
             return Err(Error::Other("jobs cannot be empty".into()));
@@ -38,6 +38,9 @@ impl JobRegistry {
             let job_code = job_def.code().clone();
             if job_code.as_str().is_empty() {
                 return Err(Error::Other("job code cannot be empty".into()));
+            }
+            if job_code.as_str().contains('/') {
+                return Err(Error::Other(format!("job code {job_code} must not contain '/'")));
             }
             if jobs_by_code.contains_key(&job_code) {
                 return Err(Error::Other(format!("job {job_code} has duplicate")));

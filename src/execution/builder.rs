@@ -352,10 +352,11 @@ impl JobsManagerBuilder {
     /// # Errors
     ///
     /// Returns [`Error::Other`] if no storage backend was chosen, if the chosen backend cannot be
-    /// constructed, if no job was added, if a job carries an empty code, if a job has no initial
-    /// task, if two jobs share a code, if a task definition cannot produce a legal task, if one
-    /// code carries two different executors, if a dependency names a task outside its own job, if a
-    /// dependency names a task created at runtime, or if the declared dependencies form a cycle.
+    /// constructed, if no job was added, if a job carries an empty code or one holding a `/`, if a
+    /// job has no initial task, if two jobs share a code, if a task definition cannot produce a
+    /// legal task, if one code carries two different executors, if a dependency names a task
+    /// outside its own job, if a dependency names a task created at runtime, or if the declared
+    /// dependencies form a cycle.
     ///
     /// The settings the `const` setters accept without looking at them are validated here too, so
     /// it also returns [`Error::Other`] for [`Self::workers`] of 0, a [`Self::poll_interval`] of
@@ -768,6 +769,30 @@ mod tests {
             .expect("a job with an empty code must not build");
 
         assert!(error.to_string().contains("job code cannot be empty"), "got: {error}");
+    }
+
+    /// A code is one segment of the keys its job's state is stored under, so a `/` in it would put
+    /// that state below the prefix of another job. The same job under a code without one builds,
+    /// which is what makes the slash the reason for the refusal.
+    #[tokio::test]
+    async fn build_rejects_a_job_whose_code_holds_a_slash() {
+        let build_job = |code: &'static str| {
+            JobsManagerBuilder::new()
+                .in_memory()
+                .job(code, |j| {
+                    j.add_task(task("t"), noop_executor());
+                })
+                .build()
+        };
+        build_job("job_a").await.expect("the job under a code without a '/' must build");
+
+        let error = build_job("job/a")
+            .await
+            .err()
+            .expect("a job whose code holds a '/' must not build");
+
+        assert!(matches!(error, Error::Other(_)), "got: {error:?}");
+        assert!(!error.is_retryable());
     }
 
     #[tokio::test]

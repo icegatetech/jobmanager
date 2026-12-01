@@ -13,6 +13,9 @@ use crate::core::task::{ImmutableTask, Task, TaskCode, TaskDefinition, TaskRef, 
 use crate::execution::executor::TaskExecutor;
 
 /// Job identifier used to select a job definition and persisted state.
+///
+/// A code is one path segment of the keys the job's state is stored under, used verbatim: it is
+/// not empty and holds no `/`, which would put the state below the prefix of another job.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobCode(String);
@@ -20,16 +23,13 @@ pub struct JobCode(String);
 impl JobCode {
     /// Wraps a raw code as-is; nothing is validated here.
     ///
-    /// Emptiness and uniqueness are enforced later, by
+    /// That the code is one path segment, and is unique, is enforced later, by
     /// [`JobsManagerBuilder::build`](crate::JobsManagerBuilder::build).
     pub fn new(code: impl Into<String>) -> Self {
         Self(code.into())
     }
 
     /// Borrows the raw code.
-    ///
-    /// The code is used verbatim as a path segment of the job's state prefix in object storage,
-    /// so it must be a valid object-key component.
     pub fn as_str(&self) -> &str {
         &self.0
     }
