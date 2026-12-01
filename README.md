@@ -147,12 +147,14 @@ configuration's prefix:
 What it never does: write, delete, take a task, or create the bucket or container — building a
 reader fails when the container is not there, whatever the configuration allows. It shares no
 client or cache with a pool, so it adds nothing to a pool's passes. It reads objects of either
-codec, each by the codec its key names. It does not retry: a call that failed is yours to repeat.
-Cleanup goes on deleting old iterations while you read, so an iteration a listing named reads as
-`None` once it is gone.
+codec, each by the codec its key names. A request the store refused with a status that clears on
+its own is repeated under the configuration's retry policy, as a pool's are, so an error that
+reaches you is one no repetition cleared. Cleanup goes on deleting old iterations while you read,
+so an iteration a listing named reads as `None` once it is gone.
 
-Each call costs the listing pages or the one read its documentation names, and the numbers it is
-held to are in the register `make quota` prints, among the scenarios a pool repeats.
+A call that meets no failure costs the listing pages or the one read its documentation names, and
+the numbers it is held to are in the register `make quota` prints, among the scenarios a pool
+repeats.
 
 ## Features
 

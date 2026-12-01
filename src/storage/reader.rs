@@ -17,6 +17,7 @@ use crate::core::error::{Error, Result};
 use crate::core::job::{JobCode, JobStatus};
 use crate::core::task::{DependencyTolerance, Task, TaskCode, TaskCondition, TaskRetry, TaskStatus};
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
+use crate::infra::retrier::{Retrier, RetryStep};
 #[cfg(feature = "storage-azure")]
 use crate::storage::azure::{AzureBackend, AzureConfig};
 use crate::storage::backend::{Backend, ListedObject, ListingRequest};
@@ -41,14 +42,18 @@ use crate::storage::{StorageError, StorageResult};
 ///   creation turned off, whatever the configuration says, and fails when it is not there.
 /// - **It reads either codec.** Each object is decoded by the codec its key's extension names, so a
 ///   prefix holding state of both is read whole; the codec the configuration names is not used.
-/// - **It does not retry.** Each call is the requests its own documentation names; a failed one is
-///   the caller's to repeat.
+/// - **It repeats what a repetition can clear.** A request the store refused with a status that
+///   clears on its own - a timeout, `429`, `5xx` - is repeated under the retry policy the
+///   configuration names, the way a pool's are, so an error that reaches the caller is one no
+///   repetition cleared. Nothing else is repeated: a call that meets no failure costs exactly the
+///   requests its own documentation names.
 ///
 /// What it reads is a snapshot: workers go on writing, and cleanup goes on deleting old iterations,
 /// so an iteration a listing named may have moved on, or be gone, by the time it is read.
 pub struct JobStateReader {
     store: Box<dyn Backend>,
     state_object_keys: StateObjectKeys,
+    retrier: Retrier,
 }
 
 impl JobStateReader {
@@ -67,9 +72,9 @@ impl JobStateReader {
     #[cfg(feature = "storage-s3")]
     pub(crate) async fn from_s3_config(config: S3Config, metrics: Arc<dyn MetricsSink>) -> Result<Self> {
         let config = config.with_container_creation(false);
-        let store = S3Backend::connect(&config, metrics).await?;
+        let (store, retrier) = S3Backend::connect(&config, metrics).await?;
 
-        Ok(Self::new(Box::new(store), config.into_state_prefix()))
+        Ok(Self::new(Box::new(store), retrier, config.into_state_prefix()))
     }
 
     /// Reader of the Azure Blob Storage container `config` names, under its state prefix.
@@ -87,9 +92,9 @@ impl JobStateReader {
     #[cfg(feature = "storage-azure")]
     pub(crate) async fn from_azure_config(config: AzureConfig, metrics: Arc<dyn MetricsSink>) -> Result<Self> {
         let config = config.with_container_creation(false);
-        let store = AzureBackend::connect(&config, metrics).await?;
+        let (store, retrier) = AzureBackend::connect(&config, metrics).await?;
 
-        Ok(Self::new(Box::new(store), config.into_state_prefix()))
+        Ok(Self::new(Box::new(store), retrier, config.into_state_prefix()))
     }
 
     /// Reader of the Google Cloud Storage bucket `config` names, under its state prefix. No project
@@ -108,22 +113,24 @@ impl JobStateReader {
     #[cfg(feature = "storage-gcs")]
     pub(crate) async fn from_gcs_config(config: GcsConfig, metrics: Arc<dyn MetricsSink>) -> Result<Self> {
         let config = config.with_container_creation(false);
-        let store = GcsBackend::connect(&config, metrics).await?;
+        let (store, retrier) = GcsBackend::connect(&config, metrics).await?;
 
-        Ok(Self::new(Box::new(store), config.into_state_prefix()))
+        Ok(Self::new(Box::new(store), retrier, config.into_state_prefix()))
     }
 
-    fn new(store: Box<dyn Backend>, state_prefix: String) -> Self {
+    fn new(store: Box<dyn Backend>, retrier: Retrier, state_prefix: String) -> Self {
         Self {
             store,
             state_object_keys: StateObjectKeys::new(state_prefix),
+            retrier,
         }
     }
 
     /// Every job that has state under the prefix, each with every iteration the listing named.
     ///
     /// One listing of the prefix, a request per page of the size the configuration names, and no
-    /// read. Jobs come in the order of their codes, the iterations of each newest first. An object
+    /// read; a page refused with a status that clears on its own is asked for again, alone. Jobs
+    /// come in the order of their codes, the iterations of each newest first. An object
     /// that is not a state object - a stray file, a key nested below a job's prefix, a name whose
     /// number does not parse - is skipped. An iteration stored by both codecs is listed once for
     /// each. An empty result means no state is stored under the prefix.
@@ -131,7 +138,7 @@ impl JobStateReader {
     /// # Errors
     ///
     /// Returns [`Error::Cancelled`] when `cancel_token` stopped the listing, and [`Error::Other`]
-    /// when the store refused a page of it.
+    /// when the store refused a page of it in a way no repetition cleared.
     pub async fn list_jobs(&self, cancel_token: &CancellationToken) -> Result<Vec<JobListing>> {
         let mut iterations_by_job: BTreeMap<String, Vec<IterationListing>> = BTreeMap::new();
         self.list_state_objects(
@@ -161,14 +168,14 @@ impl JobStateReader {
 
     /// Iterations of `code` the store holds, newest first.
     ///
-    /// One listing of the job's prefix, a request per page of the size the configuration names, and
-    /// no read. Objects that are not state objects of this job are skipped, as [`Self::list_jobs`]
+    /// One listing of the job's prefix, paged and repeated as [`Self::list_jobs`]'s is, and no
+    /// read. Objects that are not state objects of this job are skipped, as [`Self::list_jobs`]
     /// skips them. Empty when no state of the job is stored.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Cancelled`] when `cancel_token` stopped the listing, and [`Error::Other`]
-    /// when the store refused a page of it.
+    /// when the store refused a page of it in a way no repetition cleared.
     pub async fn list_iterations(
         &self,
         code: &JobCode,
@@ -193,14 +200,16 @@ impl JobStateReader {
     /// The state of the iteration of `code` that `iteration` names, decoded by the codec it names.
     ///
     /// One read of whatever the store holds under that key when the request lands, which may be
-    /// newer than what the listing saw: workers go on writing the iteration they run. `None` when the
-    /// object is not stored any more - cleanup deletes old iterations, and one a listing named can be
-    /// gone by the time it is read.
+    /// newer than what the listing saw: workers go on writing the iteration they run. A read refused
+    /// with a status that clears on its own is repeated; one whose object does not decode is not,
+    /// since no repetition changes what is stored. `None` when the object is not stored any more -
+    /// cleanup deletes old iterations, and one a listing named can be gone by the time it is read.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Cancelled`] when `cancel_token` stopped the read, and [`Error::Other`] when
-    /// the store refused it or the object does not decode as job state.
+    /// the store refused it in a way no repetition cleared or the object does not decode as job
+    /// state.
     pub async fn read_iteration(
         &self,
         code: &JobCode,
@@ -211,10 +220,22 @@ impl JobStateReader {
             .state_object_keys
             .build_iteration_key(code, iteration.iter_num, iteration.codec);
 
-        let state_bytes = match self.store.get_object(&key, None, cancel_token).await {
-            Ok(state_bytes) => state_bytes,
-            Err(StorageError::NotFound(_)) => return Ok(None),
-            Err(error) => return Err(Self::translate_storage_error(&error)),
+        let read = self
+            .retrier
+            .retry(
+                || async {
+                    match self.store.get_object(&key, None, cancel_token).await {
+                        Ok(state_bytes) => Ok(RetryStep::Done(Some(state_bytes))),
+                        Err(StorageError::NotFound(_)) => Ok(RetryStep::Done(None)),
+                        Err(error) => error.into_retry_step(),
+                    }
+                },
+                cancel_token,
+            )
+            .await
+            .map_err(|error| Self::translate_storage_error(&error))?;
+        let Some(state_bytes) = read else {
+            return Ok(None);
         };
         let stored_job = iteration
             .codec
@@ -226,7 +247,8 @@ impl JobStateReader {
     }
 
     /// Walks every page of the listing of `prefix`, handing each state object it names to
-    /// `visit_state_object` and skipping every other key.
+    /// `visit_state_object` and skipping every other key. Each page is repeated on its own, so a
+    /// refusal of the last one does not cost the ones before it again.
     async fn list_state_objects(
         &self,
         prefix: &str,
@@ -241,13 +263,22 @@ impl JobStateReader {
             }
 
             let listed_page = self
-                .store
-                .list_objects(
-                    ListingRequest {
-                        prefix,
-                        start_key: None,
-                        page_size: self.store.list_page_size(),
-                        cursor,
+                .retrier
+                .retry(
+                    || {
+                        let cursor = cursor.clone();
+                        async move {
+                            let request = ListingRequest {
+                                prefix,
+                                start_key: None,
+                                page_size: self.store.list_page_size(),
+                                cursor,
+                            };
+                            match self.store.list_objects(request, cancel_token).await {
+                                Ok(listed_page) => Ok(RetryStep::Done(listed_page)),
+                                Err(error) => error.into_retry_step(),
+                            }
+                        }
                     },
                     cancel_token,
                 )
@@ -267,8 +298,8 @@ impl JobStateReader {
         }
     }
 
-    /// The public error a failed storage call amounts to: a cancellation stays one, and every other
-    /// failure is reported with what the store said.
+    /// The public error a failed storage call amounts to, once the retries are behind it: a
+    /// cancellation stays one, and every other failure is reported with what the store said.
     fn translate_storage_error(error: &StorageError) -> Error {
         match error {
             StorageError::Cancelled => Error::Cancelled,
@@ -555,5 +586,291 @@ impl TaskRun {
     /// caller's: no clock is read, so the tasks of one run judged at one moment agree.
     pub fn condition(&self, now: DateTime<Utc>) -> TaskCondition {
         self.task.condition(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use parking_lot::Mutex;
+
+    use super::*;
+    use crate::infra::retrier::RetrierConfig;
+    use crate::storage::backend::{ListedPage, ListingStartBound, PutCondition};
+
+    /// Keys of iterations 3 and 1 of `job` under the JSON codec, stated rather than built so a case
+    /// does not read the layout back off the builder under test.
+    const ITERATION_3_KEY: &str = "jobs/job/state-18446744073709551612.json";
+    const ITERATION_1_KEY: &str = "jobs/job/state-18446744073709551614.json";
+
+    /// Cursor the first scripted page hands the second request.
+    const SECOND_PAGE_CURSOR: &str = "page-two";
+
+    /// Attempts the reader under test is given, so a case can tell the policy's bound from a
+    /// repetition that never ends.
+    const MAX_ATTEMPTS: usize = 3;
+
+    /// Iteration 1 of `job` as the JSON codec writes it, reduced to the fields a stored iteration
+    /// requires.
+    const STORED_ITERATION_JSON: &str = r#"{
+        "id": "00000000-0000-0000-0000-000000000001",
+        "code": "job",
+        "iter_num": 1,
+        "status": "completed",
+        "tasks": [],
+        "updated_by": "00000000-0000-0000-0000-000000000002",
+        "started_at": "2026-12-01T00:00:00Z"
+    }"#;
+
+    /// What a case scripts and what the double records - shared with the case, because the reader
+    /// owns the double once it is built.
+    #[derive(Default)]
+    struct Script {
+        listing_answers: Mutex<VecDeque<StorageResult<ListedPage>>>,
+        read_answers: Mutex<VecDeque<StorageResult<Vec<u8>>>>,
+        requested_cursors: Mutex<Vec<Option<String>>>,
+        reads: Mutex<usize>,
+    }
+
+    impl Script {
+        fn with_listing_answers(listing_answers: Vec<StorageResult<ListedPage>>) -> Arc<Self> {
+            Arc::new(Self {
+                listing_answers: Mutex::new(listing_answers.into()),
+                ..Self::default()
+            })
+        }
+
+        fn with_read_answers(read_answers: Vec<StorageResult<Vec<u8>>>) -> Arc<Self> {
+            Arc::new(Self {
+                read_answers: Mutex::new(read_answers.into()),
+                ..Self::default()
+            })
+        }
+    }
+
+    /// Backend double answering each listing and each read with the next answer its script holds,
+    /// which is where a repetition is observable at all. An answer past the end of the script is a
+    /// refusal no repetition clears, so a case cannot pass on a request it did not script.
+    struct ScriptedBackend(Arc<Script>);
+
+    fn refuse_unscripted_call(operation: &str) -> StorageError {
+        StorageError::Other(format!("this case did not script {operation}"))
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for ScriptedBackend {
+        fn listing_start_bound(&self) -> ListingStartBound {
+            ListingStartBound::Exclusive
+        }
+
+        fn list_page_size(&self) -> i32 {
+            1
+        }
+
+        async fn put_object(
+            &self,
+            _key: &str,
+            _body: Vec<u8>,
+            _condition: PutCondition<'_>,
+            _cancel_token: &CancellationToken,
+        ) -> StorageResult<String> {
+            Err(refuse_unscripted_call("put_object"))
+        }
+
+        async fn get_object(
+            &self,
+            _key: &str,
+            _expected_version: Option<&str>,
+            _cancel_token: &CancellationToken,
+        ) -> StorageResult<Vec<u8>> {
+            *self.0.reads.lock() += 1;
+            self.0
+                .read_answers
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| Err(refuse_unscripted_call("get_object")))
+        }
+
+        async fn get_changed_object(
+            &self,
+            _key: &str,
+            _known_version: &str,
+            _cancel_token: &CancellationToken,
+        ) -> StorageResult<Option<(String, Vec<u8>)>> {
+            Err(refuse_unscripted_call("get_changed_object"))
+        }
+
+        async fn list_objects(
+            &self,
+            request: ListingRequest<'_>,
+            _cancel_token: &CancellationToken,
+        ) -> StorageResult<ListedPage> {
+            self.0.requested_cursors.lock().push(request.cursor);
+            self.0
+                .listing_answers
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| Err(refuse_unscripted_call("list_objects")))
+        }
+
+        async fn delete_objects(&self, _keys: &[String], _cancel_token: &CancellationToken) -> StorageResult<()> {
+            Err(refuse_unscripted_call("delete_objects"))
+        }
+    }
+
+    /// The reader over `script`, repeating without a pause so a case does not wait out the
+    /// production delays.
+    fn build_reader_over(script: &Arc<Script>) -> JobStateReader {
+        JobStateReader::new(
+            Box::new(ScriptedBackend(Arc::clone(script))),
+            Retrier::new(RetrierConfig {
+                max_attempts: MAX_ATTEMPTS,
+                rand_delay: Duration::ZERO,
+                delays: vec![Duration::ZERO],
+            }),
+            "jobs".to_string(),
+        )
+    }
+
+    fn build_page(key: &str, next_cursor: Option<&str>) -> ListedPage {
+        ListedPage {
+            objects: vec![ListedObject {
+                key: key.to_string(),
+                version: None,
+                last_modified: None,
+                size: None,
+            }],
+            next_cursor: next_cursor.map(str::to_string),
+        }
+    }
+
+    const fn build_iteration_1() -> IterationListing {
+        IterationListing {
+            iter_num: 1,
+            codec: JobStateCodecKind::Json,
+            last_modified: None,
+            size: None,
+        }
+    }
+
+    async fn read_iteration_1(reader: &JobStateReader) -> Result<Option<JobRun>> {
+        reader
+            .read_iteration(&JobCode::new("job"), &build_iteration_1(), &CancellationToken::new())
+            .await
+    }
+
+    /// A page the store refused with a status it clears on its own is asked for again, and only
+    /// that page: the cursor of the second page is what the repetition carries.
+    ///
+    /// Checked by breaking it: listing a page without the retrier lets the `503` out as the error
+    /// of the whole listing.
+    #[tokio::test]
+    async fn a_listing_page_refused_with_a_status_that_clears_is_asked_for_again_alone() {
+        let script = Script::with_listing_answers(vec![
+            Ok(build_page(ITERATION_3_KEY, Some(SECOND_PAGE_CURSOR))),
+            Err(StorageError::ServiceUnavailable),
+            Ok(build_page(ITERATION_1_KEY, None)),
+        ]);
+        let reader = build_reader_over(&script);
+
+        let iterations = reader
+            .list_iterations(&JobCode::new("job"), &CancellationToken::new())
+            .await
+            .expect("a refusal the store clears must not end the listing");
+
+        assert_eq!(
+            iterations.iter().map(IterationListing::iter_num).collect::<Vec<_>>(),
+            vec![3, 1]
+        );
+        assert_eq!(
+            *script.requested_cursors.lock(),
+            vec![
+                None,
+                Some(SECOND_PAGE_CURSOR.to_string()),
+                Some(SECOND_PAGE_CURSOR.to_string())
+            ]
+        );
+    }
+
+    /// A read the store refused with a status it clears on its own is repeated.
+    ///
+    /// Checked by breaking it: reading without the retrier lets the timeout out as the error.
+    #[tokio::test]
+    async fn a_read_refused_with_a_status_that_clears_is_repeated() {
+        let script = Script::with_read_answers(vec![
+            Err(StorageError::Timeout),
+            Ok(STORED_ITERATION_JSON.as_bytes().to_vec()),
+        ]);
+        let reader = build_reader_over(&script);
+
+        let run = read_iteration_1(&reader)
+            .await
+            .expect("a refusal the store clears must not end the read")
+            .expect("the scripted iteration is stored");
+
+        assert_eq!(run.iter_num(), 1);
+        assert_eq!(*script.reads.lock(), 2);
+    }
+
+    /// The repetition is bounded by the policy the reader was given, and what it ends with is not
+    /// one a caller would repeat again.
+    #[tokio::test]
+    async fn a_read_the_store_keeps_refusing_ends_once_the_attempts_are_spent() {
+        let script =
+            Script::with_read_answers((0..=MAX_ATTEMPTS).map(|_| Err(StorageError::ServiceUnavailable)).collect());
+        let reader = build_reader_over(&script);
+
+        let error = read_iteration_1(&reader)
+            .await
+            .expect_err("a store that never clears its refusal must end the read");
+
+        assert!(matches!(error, Error::Other(_)), "got: {error:?}");
+        assert!(!error.is_retryable());
+        assert_eq!(*script.reads.lock(), MAX_ATTEMPTS);
+    }
+
+    /// An object that does not decode is read once: no repetition changes what is stored, so the
+    /// readable answer scripted after it is never asked for.
+    ///
+    /// Checked by breaking it: decoding inside the repeated read, with a decoding failure taken for
+    /// one the store clears, reaches the second answer and reads the iteration.
+    #[tokio::test]
+    async fn a_read_whose_object_does_not_decode_is_not_repeated() {
+        let script = Script::with_read_answers(vec![
+            Ok(b"not job state".to_vec()),
+            Ok(STORED_ITERATION_JSON.as_bytes().to_vec()),
+        ]);
+        let reader = build_reader_over(&script);
+
+        let error = read_iteration_1(&reader)
+            .await
+            .expect_err("an object that does not decode must not read as an iteration");
+
+        assert!(matches!(error, Error::Other(_)), "got: {error:?}");
+        assert!(!error.is_retryable());
+        assert_eq!(*script.reads.lock(), 1);
+    }
+
+    /// A refusal no repetition clears is not repeated either.
+    ///
+    /// Checked by breaking it: taking every refusal for one the store clears reaches the second
+    /// answer and reads the iteration.
+    #[tokio::test]
+    async fn a_read_refused_in_a_way_no_repetition_clears_is_not_repeated() {
+        let script = Script::with_read_answers(vec![
+            Err(StorageError::Auth("denied".to_string())),
+            Ok(STORED_ITERATION_JSON.as_bytes().to_vec()),
+        ]);
+        let reader = build_reader_over(&script);
+
+        let error = read_iteration_1(&reader)
+            .await
+            .expect_err("a refusal no repetition clears must end the read");
+
+        assert!(matches!(error, Error::Other(_)), "got: {error:?}");
+        assert!(!error.is_retryable());
+        assert_eq!(*script.reads.lock(), 1);
     }
 }

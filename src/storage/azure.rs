@@ -198,12 +198,13 @@ pub(crate) struct AzureBackend {
 impl AzureBackend {
     /// Connects to `config.endpoint`, makes sure `config.container_name` is reachable - creating it
     /// when it is missing and `config.is_container_creation_allowed` allows it - and hands out the
-    /// backend over the container, every request it sends reported to `metrics`.
+    /// backend over the container, every request it sends reported to `metrics`, with the retry
+    /// policy `config.retrier_config` names for the calls that retry.
     ///
-    /// The check and the creation are retried per `config.retrier_config`; a persistent failure
-    /// (including one from a concurrent creator returning a non-409 error, and a missing container
-    /// the configuration forbids creating) is returned as [`Error::Other`](crate::Error::Other).
-    pub(crate) async fn connect(config: &AzureConfig, metrics: Arc<dyn MetricsSink>) -> Result<Self, Error> {
+    /// The check and the creation are retried per that policy; a persistent failure (including one
+    /// from a concurrent creator returning a non-409 error, and a missing container the
+    /// configuration forbids creating) is returned as [`Error::Other`](crate::Error::Other).
+    pub(crate) async fn connect(config: &AzureConfig, metrics: Arc<dyn MetricsSink>) -> Result<(Self, Retrier), Error> {
         info!("Starting jobmanager with azure storage {}", config.endpoint);
 
         let container_client = Arc::new(Self::build_client(config)?);
@@ -257,13 +258,15 @@ impl AzureBackend {
             .await
             .map_err(|e| Error::Other(format!("Failed to init container: {e}")))?;
 
-        Ok(Self {
+        let store = Self {
             container_client,
             content_type: config.job_state_codec.codec().content_type(),
             metrics,
             list_page_size: config.list_page_size,
             request_timeout,
-        })
+        };
+
+        Ok((store, retrier))
     }
 
     /// Connects as [`AzureBackend::connect`] does and hands out the storage built over the
@@ -273,7 +276,7 @@ impl AzureBackend {
         registry: Arc<dyn JobDefinitionRegistry>,
         metrics: Arc<dyn MetricsSink>,
     ) -> Result<ObjectStorage<Self>, Error> {
-        let store = Self::connect(&config, metrics).await?;
+        let (store, retrier) = Self::connect(&config, metrics).await?;
         let codec = config.job_state_codec.codec();
 
         Ok(ObjectStorage::new(
@@ -281,7 +284,7 @@ impl AzureBackend {
             JobPaths::new(config.state_prefix, codec),
             codec,
             registry,
-            Retrier::new(config.retrier_config),
+            retrier,
         ))
     }
 

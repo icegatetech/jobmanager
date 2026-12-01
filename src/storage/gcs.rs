@@ -250,12 +250,13 @@ pub(crate) struct GcsBackend {
 impl GcsBackend {
     /// Connects to `config.endpoint`, makes sure `config.bucket_name` is reachable - creating it
     /// when it is missing and `config.is_container_creation_allowed` allows it - and hands out the
-    /// backend over the bucket, every request it sends reported to `metrics`.
+    /// backend over the bucket, every request it sends reported to `metrics`, with the retry policy
+    /// `config.retrier_config` names for the calls that retry.
     ///
-    /// The check and the creation are retried per `config.retrier_config`; a persistent failure
-    /// (including one from a concurrent creator returning a non-409 status, and a missing bucket the
-    /// configuration forbids creating) is returned as [`Error::Other`](crate::Error::Other).
-    pub(crate) async fn connect(config: &GcsConfig, metrics: Arc<dyn MetricsSink>) -> Result<Self, Error> {
+    /// The check and the creation are retried per that policy; a persistent failure (including one
+    /// from a concurrent creator returning a non-409 status, and a missing bucket the configuration
+    /// forbids creating) is returned as [`Error::Other`](crate::Error::Other).
+    pub(crate) async fn connect(config: &GcsConfig, metrics: Arc<dyn MetricsSink>) -> Result<(Self, Retrier), Error> {
         info!("Starting jobmanager with gcs storage {}", config.endpoint);
 
         let missing_bucket_policy = config.build_missing_bucket_policy()?;
@@ -265,22 +266,26 @@ impl GcsBackend {
             build_credentials(&config.credentials_source)?,
         )?;
 
+        let retrier = Retrier::new(config.retrier_config.clone());
+
         Self::reach_bucket(
             &client,
             &config.bucket_name,
             &missing_bucket_policy,
             config.request_timeout,
-            &Retrier::new(config.retrier_config.clone()),
+            &retrier,
         )
         .await?;
 
-        Ok(Self {
+        let store = Self {
             client,
             content_type: config.job_state_codec.codec().content_type(),
             metrics,
             list_page_size: config.list_page_size,
             request_timeout: config.request_timeout,
-        })
+        };
+
+        Ok((store, retrier))
     }
 
     /// Connects as [`GcsBackend::connect`] does and hands out the storage built over the bucket.
@@ -289,7 +294,7 @@ impl GcsBackend {
         registry: Arc<dyn JobDefinitionRegistry>,
         metrics: Arc<dyn MetricsSink>,
     ) -> Result<ObjectStorage<Self>, Error> {
-        let store = Self::connect(&config, metrics).await?;
+        let (store, retrier) = Self::connect(&config, metrics).await?;
         let codec = config.job_state_codec.codec();
 
         Ok(ObjectStorage::new(
@@ -297,7 +302,7 @@ impl GcsBackend {
             JobPaths::new(config.state_prefix, codec),
             codec,
             registry,
-            Retrier::new(config.retrier_config),
+            retrier,
         ))
     }
 
