@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::baggage::Baggage;
 use crate::core::job::{Job, JobCode, JobStatus, TaskLimits};
 use crate::core::task::{DependencyTolerance, RestoredTask, Task, TaskCode, TaskRetry, TaskStatus};
 
@@ -61,6 +62,11 @@ pub(crate) struct StoredTask {
     /// Absent from an object written before tasks carried a trace, which reads as no trace recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_trace_id: Option<String>,
+    /// Absent from an object written before tasks carried baggage, which reads as none.
+    #[serde(default, skip_serializing_if = "Baggage::is_empty")]
+    definition_baggage: Baggage,
+    #[serde(default, skip_serializing_if = "Baggage::is_empty")]
+    execution_baggage: Baggage,
 }
 
 impl StoredTask {
@@ -86,6 +92,8 @@ impl StoredTask {
             tolerance: task.tolerance(),
             depends_on: task.depends_on().to_vec(),
             execution_trace_id: task.execution_trace_id().map(str::to_string),
+            definition_baggage: task.definition_baggage().clone(),
+            execution_baggage: task.execution_baggage().clone(),
         }
     }
 
@@ -112,6 +120,8 @@ impl StoredTask {
             tolerance: self.tolerance,
             depends_on: self.depends_on,
             execution_trace_id: self.execution_trace_id,
+            definition_baggage: self.definition_baggage,
+            execution_baggage: self.execution_baggage,
         })
     }
 }
@@ -549,6 +559,60 @@ mod tests {
                 Some(TRACE_ID),
                 "{codec:?}"
             );
+        }
+    }
+
+    /// An object written before tasks carried baggage has neither map, and has to read as a task
+    /// with both empty - under both codecs - whatever else it holds, a trace id written by the
+    /// release before baggage included.
+    #[test]
+    fn stored_task_without_baggage_reads_with_empty_maps() {
+        let json_bytes = stored_job_json(
+            "completed",
+            &format!(r#", "timeout_ms": 5000, "max_lifetime_ms": 7000, "execution_trace_id": "{TRACE_ID}""#),
+        )
+        .into_bytes();
+        let cbor_bytes = JobStateCodecKind::Cbor
+            .codec()
+            .serialize(&serde_json::from_slice::<StoredJob>(&json_bytes).expect("the stored state must parse"))
+            .expect("the state must encode");
+
+        for (codec, stored_bytes) in [
+            (JobStateCodecKind::Json, json_bytes),
+            (JobStateCodecKind::Cbor, cbor_bytes),
+        ] {
+            let job = restore_job_through(codec, &stored_bytes);
+
+            let task = job.tasks_as_iter().next().expect("the state declares one task");
+            assert!(task.definition_baggage().is_empty(), "{codec:?}");
+            assert!(task.execution_baggage().is_empty(), "{codec:?}");
+        }
+    }
+
+    /// Both maps come back from either codec as stored, with a value that is not ASCII.
+    #[test]
+    fn stored_task_round_trips_both_baggage_maps() {
+        let mut definition_baggage = Baggage::new();
+        definition_baggage.insert("a", "1").expect("fits");
+        let mut execution_baggage = Baggage::new();
+        execution_baggage.insert("b", "\u{fc}").expect("fits");
+        let mut stored_job =
+            serde_json::from_str::<StoredJob>(&stored_job_json_with_bounds()).expect("the stored state must parse");
+        stored_job.tasks[0].definition_baggage = definition_baggage.clone();
+        stored_job.tasks[0].execution_baggage = execution_baggage.clone();
+        let job = stored_job.into_job(None, None, TaskLimits::default(), FIXTURE_VERSION);
+
+        for codec in [JobStateCodecKind::Json, JobStateCodecKind::Cbor] {
+            let stored_bytes = codec
+                .codec()
+                .serialize(&StoredJob::from_job(&job))
+                .expect("the state must encode");
+
+            let restored = restore_job_through(codec, &stored_bytes);
+
+            let task = restored.tasks_as_iter().next().expect("the state declares one task");
+            assert_eq!(task.definition_baggage(), &definition_baggage, "{codec:?}");
+            assert_eq!(task.execution_baggage(), &execution_baggage, "{codec:?}");
         }
     }
 }

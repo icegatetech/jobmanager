@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::baggage::Baggage;
 use crate::core::error::JobError;
 use crate::core::job::{JobDefinitionId, TaskLimits};
 
@@ -285,6 +286,7 @@ pub struct TaskDefinition {
     depends_on: Vec<TaskRef>,
     max_attempts: u32,
     tolerance: DependencyTolerance,
+    baggage: Baggage,
 }
 
 impl TaskDefinition {
@@ -312,6 +314,7 @@ impl TaskDefinition {
             depends_on: Vec::new(),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             tolerance: DependencyTolerance::default(),
+            baggage: Baggage::new(),
         }
     }
 
@@ -321,6 +324,21 @@ impl TaskDefinition {
     pub fn with_input(mut self, input: Vec<u8>) -> Self {
         self.input = input;
         self
+    }
+
+    /// Attaches the baggage every task created from this definition starts with, replacing
+    /// whatever was attached before.
+    ///
+    /// The crate stores it with the task and never reads it; see [`Baggage`].
+    #[must_use]
+    pub fn with_baggage(mut self, baggage: Baggage) -> Self {
+        self.baggage = baggage;
+        self
+    }
+
+    /// The baggage the definition carries.
+    pub const fn baggage(&self) -> &Baggage {
+        &self.baggage
     }
 
     /// Code under which this task's executor is looked up in the job definition.
@@ -663,6 +681,11 @@ pub(crate) struct Task {
     /// Trace id of the execution the latest start began, as the tracing that execution runs in
     /// names it; `None` when no trace was recorded for it, or the task was never started.
     execution_trace_id: Option<String>,
+    /// Baggage the task's definition carried, which stays as created.
+    definition_baggage: Baggage,
+    /// Baggage set while the latest execution ran; empty until one sets any, and dropped by the
+    /// next start.
+    execution_baggage: Baggage,
 }
 
 /// What a task that already has a history is rebuilt from.
@@ -690,6 +713,8 @@ pub(crate) struct RestoredTask {
     pub(crate) tolerance: DependencyTolerance,
     pub(crate) depends_on: Vec<Uuid>,
     pub(crate) execution_trace_id: Option<String>,
+    pub(crate) definition_baggage: Baggage,
+    pub(crate) execution_baggage: Baggage,
 }
 
 impl Task {
@@ -737,6 +762,8 @@ impl Task {
             tolerance: task_def.tolerance(),
             depends_on,
             execution_trace_id: None,
+            definition_baggage: task_def.baggage().clone(),
+            execution_baggage: Baggage::new(),
         }
     }
 
@@ -767,6 +794,8 @@ impl Task {
             tolerance: fields.tolerance,
             depends_on: fields.depends_on,
             execution_trace_id: fields.execution_trace_id,
+            definition_baggage: fields.definition_baggage,
+            execution_baggage: fields.execution_baggage,
         }
     }
 
@@ -864,6 +893,14 @@ impl Task {
 
     pub(crate) fn execution_trace_id(&self) -> Option<&str> {
         self.execution_trace_id.as_deref()
+    }
+
+    pub(crate) const fn definition_baggage(&self) -> &Baggage {
+        &self.definition_baggage
+    }
+
+    pub(crate) const fn execution_baggage(&self) -> &Baggage {
+        &self.execution_baggage
     }
 
     // State checks. The two deadline predicates take the moment to judge by, so the verdict built
@@ -1118,6 +1155,8 @@ impl Task {
         // A trace names one execution and this start begins another, which may go without one: the
         // trace of the execution before must not pass for it.
         self.execution_trace_id = None;
+        // Baggage set by an execution describes that execution, as the trace does.
+        self.execution_baggage = Baggage::new();
 
         Ok(())
     }
@@ -1680,6 +1719,8 @@ mod tests {
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
             execution_trace_id: None,
+            definition_baggage: Baggage::new(),
+            execution_baggage: Baggage::new(),
         }
     }
 

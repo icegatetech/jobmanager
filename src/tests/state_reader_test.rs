@@ -22,6 +22,7 @@ use super::common::stored_run::{
 };
 use super::common::waiting::wait_until;
 use super::common::{UnusedJobRegistry, persist_completed_iterations};
+use crate::core::baggage::Baggage;
 use crate::core::error::Error;
 use crate::core::job::{JobCode, JobDefinition, JobDefinitionId, JobStatus, TaskLimits};
 use crate::core::task::{DependencyTolerance, TaskCode, TaskCondition, TaskDefinition, TaskRef, TaskRetry, TaskStatus};
@@ -205,6 +206,48 @@ async fn run_reader_reads_a_completed_run_with_its_tasks(
                 ("first", TaskStatus::Completed, TaskCondition::Completed, TASK_OUTPUT),
                 ("second", TaskStatus::Completed, TaskCondition::Completed, TASK_OUTPUT),
             ],
+            "{} {codec:?}",
+            harness.provider_name()
+        );
+    }
+
+    Ok(())
+}
+
+/// A task's definition baggage is stored with it and read back by the reader, under every codec.
+async fn run_reader_returns_definition_baggage_merged_under_execution_baggage(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("baggage_job");
+    let executor = task_fn(|_ctx| async { Ok(TaskOutcome::Completed(TASK_OUTPUT.to_vec())) });
+    let mut definition_baggage = Baggage::new();
+    definition_baggage.insert("k", "definition")?;
+    definition_baggage.insert("only", "d")?;
+    for codec in CODECS {
+        let state_prefix = build_state_prefix("baggage", codec);
+        let job_def = build_job_definition(
+            &job_code,
+            vec![TaskDefinition::new(TaskCode::new("carrier"), TASK_TIMEOUT).with_baggage(definition_baggage.clone())],
+            &executor,
+        )?;
+        let mut manager_env = start_pool(harness, &state_prefix, codec, job_def, Arc::new(NoopMetrics)).await?;
+        manager_env.wait_for_all_jobs_completion(Duration::from_secs(15)).await?;
+        manager_env.stop().await;
+        let reader = build_reader(harness, &state_prefix, Arc::new(NoopMetrics)).await?;
+
+        let run = read_newest_iteration(&reader, &job_code).await?;
+
+        let [task] = run.tasks() else {
+            return Err(format!(
+                "{} {codec:?}: one task is stored, read {:?}",
+                harness.provider_name(),
+                run.tasks()
+            )
+            .into());
+        };
+        assert_eq!(
+            task.baggage(),
+            definition_baggage,
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -820,7 +863,7 @@ mod on_s3 {
         run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
         run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
-        run_reader_reports_an_expired_lease,
+        run_reader_reports_an_expired_lease, run_reader_returns_definition_baggage_merged_under_execution_baggage,
     };
     use crate::tests::common::provider_harness::S3ProviderHarness;
 
@@ -846,6 +889,13 @@ mod on_s3 {
     async fn reader_reads_back_every_setting_a_task_was_defined_with_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_reader_reads_back_every_setting_a_task_was_defined_with(&S3ProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_returns_definition_baggage_merged_under_execution_baggage_on_s3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_reader_returns_definition_baggage_merged_under_execution_baggage(&S3ProviderHarness::start().await?).await
     }
 
     #[tokio::test]
@@ -907,7 +957,7 @@ mod on_azure {
         run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
         run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
-        run_reader_reports_an_expired_lease,
+        run_reader_reports_an_expired_lease, run_reader_returns_definition_baggage_merged_under_execution_baggage,
     };
     use crate::tests::common::provider_harness::AzureProviderHarness;
 
@@ -934,6 +984,14 @@ mod on_azure {
     {
         crate::tests::common::init_tracing();
         run_reader_reads_back_every_setting_a_task_was_defined_with(&AzureProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_returns_definition_baggage_merged_under_execution_baggage_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_reader_returns_definition_baggage_merged_under_execution_baggage(&AzureProviderHarness::start().await?)
+            .await
     }
 
     #[tokio::test]
@@ -996,7 +1054,7 @@ mod on_gcs {
         run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
         run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
-        run_reader_reports_an_expired_lease,
+        run_reader_reports_an_expired_lease, run_reader_returns_definition_baggage_merged_under_execution_baggage,
     };
     use crate::tests::common::provider_harness::GcsProviderHarness;
 
@@ -1023,6 +1081,13 @@ mod on_gcs {
     {
         crate::tests::common::init_tracing();
         run_reader_reads_back_every_setting_a_task_was_defined_with(&GcsProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_returns_definition_baggage_merged_under_execution_baggage_on_gcs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_reader_returns_definition_baggage_merged_under_execution_baggage(&GcsProviderHarness::start().await?).await
     }
 
     #[tokio::test]

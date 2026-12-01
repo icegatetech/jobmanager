@@ -1705,6 +1705,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::core::baggage::Baggage;
     use crate::core::task::DependencyTolerance;
     use crate::core::task::TaskRef;
     use crate::core::task::{DEFAULT_MAX_ATTEMPTS, FAILED_TASK_RETRY_PAUSE, RestoredTask};
@@ -1822,6 +1823,8 @@ mod tests {
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
             execution_trace_id: None,
+            definition_baggage: Baggage::new(),
+            execution_baggage: Baggage::new(),
         }
     }
 

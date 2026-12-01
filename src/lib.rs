@@ -152,6 +152,9 @@ pub use uuid::Uuid;
 // through `JobsManagerBuilder`'s internals - the registry, the job definition, the assembled
 // backends, the config structs the builder fills in - stays crate-internal, because the builder
 // took over their construction and `Storage` itself is not public (see `storage/mod.rs`).
+pub use crate::core::baggage::{
+    Baggage, BaggageError, MAX_BAGGAGE_BYTES, MAX_BAGGAGE_KEY_BYTES, MAX_BAGGAGE_VALUE_BYTES,
+};
 pub use crate::core::error::{Error, Result, TaskError};
 pub use crate::core::job::{DEFAULT_ITERATION_RETENTION, IterationVerdict, JobCode, JobStatus, TaskLimits};
 pub use crate::core::task::{

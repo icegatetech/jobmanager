@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use crate::core::baggage::BaggageError;
 use crate::core::job::{JobCode, JobStatus};
 use crate::infra::retrier::RetryError;
 use crate::storage::StorageError;
@@ -19,6 +20,10 @@ pub enum Error {
     /// Serialization or deserialization failed.
     #[error(transparent)]
     Serialization(#[from] serde_json::Error),
+
+    /// A baggage entry passes a limit.
+    #[error(transparent)]
+    Baggage(#[from] BaggageError),
 
     /// Operation was canceled.
     #[error("operation cancelled")]
@@ -42,7 +47,9 @@ impl Error {
     /// than on variants, matching `StorageError::is_retryable`.
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Serialization(_) | Self::Cancelled | Self::TaskExecution(_) | Self::Other(_) => false,
+            Self::Serialization(_) | Self::Baggage(_) | Self::Cancelled | Self::TaskExecution(_) | Self::Other(_) => {
+                false
+            }
         }
     }
 }
@@ -111,6 +118,7 @@ impl From<Error> for InternalError {
         match err {
             Error::Cancelled => Self::Cancelled,
             Error::Serialization(e) => Self::Other(e.to_string()),
+            Error::Baggage(e) => Self::Other(e.to_string()),
             Error::TaskExecution(e) => Self::Other(e.to_string()),
             Error::Other(msg) => Self::Other(msg),
         }
