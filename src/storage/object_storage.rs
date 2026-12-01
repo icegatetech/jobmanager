@@ -52,6 +52,13 @@ impl<B: Backend> ObjectStorage<B> {
         }
     }
 
+    /// The provider backend alone, for a case that has to see what it answers before the storage
+    /// built over it decides what the answer means.
+    #[cfg(test)]
+    pub(crate) fn into_store(self) -> B {
+        self.store
+    }
+
     fn serialize_job(&self, job: &Job) -> StorageResult<Vec<u8>> {
         self.codec.serialize(&StoredJob::from_job(job))
     }
@@ -478,6 +485,8 @@ mod tests {
                     .map(|(key, version)| ListedObject {
                         key: key.clone(),
                         version: version.clone(),
+                        last_modified: None,
+                        size: None,
                     })
                     .collect(),
                 next_cursor: None,

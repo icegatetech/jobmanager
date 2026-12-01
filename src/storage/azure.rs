@@ -15,6 +15,7 @@ use azure_storage_blob::{
         BlobContainerClientListBlobsOptions, ListBlobsResponse,
     },
 };
+use chrono::DateTime;
 use futures_util::TryStreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -591,11 +592,22 @@ impl Backend for AzureBackend {
             .into_iter()
             .filter_map(|blob| {
                 let key = blob.name?;
-                let version = blob
-                    .properties
-                    .and_then(|properties| properties.etag)
+                let properties = blob.properties;
+                let version = properties
+                    .as_ref()
+                    .and_then(|properties| properties.etag.as_ref())
                     .map(|etag| normalize_etag(etag.as_ref()));
-                Some(ListedObject { key, version })
+                let last_modified = properties
+                    .as_ref()
+                    .and_then(|properties| properties.last_modified)
+                    .and_then(|instant| DateTime::from_timestamp(instant.unix_timestamp(), instant.nanosecond()));
+                let size = properties.and_then(|properties| properties.content_length);
+                Some(ListedObject {
+                    key,
+                    version,
+                    last_modified,
+                    size,
+                })
             })
             .collect();
 

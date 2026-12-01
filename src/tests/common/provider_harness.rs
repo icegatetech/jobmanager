@@ -10,6 +10,7 @@ use async_trait::async_trait;
 
 use crate::execution::builder::JobsManagerBuilder;
 use crate::infra::metrics::MetricsSink;
+use crate::storage::backend::Backend;
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, Storage};
 
@@ -76,6 +77,13 @@ pub trait ProviderHarness: Send + Sync {
         request: &ProviderStorageRequest,
     ) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>>;
 
+    /// The provider's backend itself, without the storage built over it, so a case can call what
+    /// the backend answers a listing with before anything decides what the answer means.
+    async fn build_backend(
+        &self,
+        request: &ProviderStorageRequest,
+    ) -> Result<Box<dyn Backend>, Box<dyn std::error::Error>>;
+
     /// Points `builder` at this harness's container under `state_prefix`.
     ///
     /// The way in for a case about the public builder itself, which constructs the backend from a
@@ -86,6 +94,10 @@ pub trait ProviderHarness: Send + Sync {
     /// Keys of the state objects under `state_prefix`, in ascending order, read by a client of the
     /// test itself rather than by the backend under test.
     async fn read_state_keys(&self, state_prefix: &str) -> Result<Vec<String>, Box<dyn std::error::Error>>;
+
+    /// Bytes of the object stored under `key`, read by a client of the test itself rather than by
+    /// the backend under test.
+    async fn read_state_object(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
 }
 
 #[cfg(feature = "storage-s3")]
@@ -97,6 +109,7 @@ mod s3 {
     use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
     use crate::execution::builder::JobsManagerBuilder;
     use crate::storage::Storage;
+    use crate::storage::backend::Backend;
     use crate::storage::s3::{S3Backend, S3Config};
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::s3_container::S3TestContainer;
@@ -122,6 +135,24 @@ mod s3 {
             let probe = build_probe(&container).await;
 
             Ok(Self { container, probe })
+        }
+
+        /// Configuration of the backend under test, shared by everything the harness builds from
+        /// a request.
+        fn build_perimeter_config(&self, request: &ProviderStorageRequest) -> Result<S3Config, crate::Error> {
+            let mut config = S3Config::new(PERIMETER_CONTAINER_NAME, PERIMETER_REGION)
+                .with_endpoint(self.container.endpoint())
+                .with_static_credentials(self.container.username(), self.container.password(), None)
+                .with_state_prefix(&request.state_prefix)
+                .with_job_state_codec(request.codec);
+            if let Some(list_page_size) = request.list_page_size {
+                config = config.with_list_page_size(list_page_size)?;
+            }
+            if let Some(request_timeout) = request.request_timeout {
+                config = config.with_request_timeout(request_timeout);
+            }
+
+            Ok(config)
         }
     }
 
@@ -154,22 +185,22 @@ mod s3 {
             &self,
             request: &ProviderStorageRequest,
         ) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
-            let mut config = S3Config::new(PERIMETER_CONTAINER_NAME, PERIMETER_REGION)
-                .with_endpoint(self.container.endpoint())
-                .with_static_credentials(self.container.username(), self.container.password(), None)
-                .with_state_prefix(&request.state_prefix)
-                .with_job_state_codec(request.codec);
-            if let Some(list_page_size) = request.list_page_size {
-                config = config.with_list_page_size(list_page_size)?;
-            }
-            if let Some(request_timeout) = request.request_timeout {
-                config = config.with_request_timeout(request_timeout);
-            }
+            let config = self.build_perimeter_config(request)?;
 
             Ok(
                 Arc::new(S3Backend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?)
                     as Arc<dyn Storage>,
             )
+        }
+
+        async fn build_backend(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<Box<dyn Backend>, Box<dyn std::error::Error>> {
+            let config = self.build_perimeter_config(request)?;
+            let storage = S3Backend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?;
+
+            Ok(Box::new(storage.into_store()))
         }
 
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
@@ -205,6 +236,12 @@ mod s3 {
             keys.sort();
             Ok(keys)
         }
+
+        async fn read_state_object(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let object = self.probe.get_object().bucket(PERIMETER_CONTAINER_NAME).key(key).send().await?;
+
+            Ok(object.body.collect().await?.into_bytes().to_vec())
+        }
     }
 }
 
@@ -220,6 +257,7 @@ mod azure {
     use crate::execution::builder::JobsManagerBuilder;
     use crate::storage::Storage;
     use crate::storage::azure::{AzureBackend, AzureConfig};
+    use crate::storage::backend::Backend;
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::azure_container::AzureTestContainer;
 
@@ -245,18 +283,10 @@ mod azure {
 
             Ok(Self { container, probe })
         }
-    }
 
-    #[async_trait]
-    impl ProviderHarness for AzureProviderHarness {
-        fn provider_name(&self) -> &'static str {
-            "azure"
-        }
-
-        async fn build_storage(
-            &self,
-            request: &ProviderStorageRequest,
-        ) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
+        /// Configuration of the backend under test, shared by everything the harness builds from
+        /// a request.
+        fn build_perimeter_config(&self, request: &ProviderStorageRequest) -> Result<AzureConfig, crate::Error> {
             let mut config = AzureConfig::new(
                 self.container.endpoint(),
                 AzureTestContainer::account(),
@@ -272,11 +302,38 @@ mod azure {
                 config = config.with_request_timeout(request_timeout);
             }
 
+            Ok(config)
+        }
+    }
+
+    #[async_trait]
+    impl ProviderHarness for AzureProviderHarness {
+        fn provider_name(&self) -> &'static str {
+            "azure"
+        }
+
+        async fn build_storage(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
+            let config = self.build_perimeter_config(request)?;
+
             Ok(
                 Arc::new(
                     AzureBackend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?,
                 ) as Arc<dyn Storage>,
             )
+        }
+
+        async fn build_backend(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<Box<dyn Backend>, Box<dyn std::error::Error>> {
+            let config = self.build_perimeter_config(request)?;
+            let storage =
+                AzureBackend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?;
+
+            Ok(Box::new(storage.into_store()))
         }
 
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
@@ -307,6 +364,12 @@ mod azure {
             keys.sort();
             Ok(keys)
         }
+
+        async fn read_state_object(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let downloaded = self.probe.blob_client(key).download(None).await?;
+
+            Ok(downloaded.body.collect().await?.to_vec())
+        }
     }
 }
 
@@ -320,6 +383,7 @@ mod gcs {
     use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
     use crate::execution::builder::JobsManagerBuilder;
     use crate::storage::Storage;
+    use crate::storage::backend::Backend;
     use crate::storage::gcs::{GcsBackend, GcsConfig};
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::gcs_container::GcsTestContainer;
@@ -348,6 +412,20 @@ mod gcs {
                 container,
                 probe: reqwest::Client::builder().build()?,
             })
+        }
+
+        /// Configuration of the backend under test, shared by everything the harness builds from
+        /// a request.
+        fn build_request_config(&self, request: &ProviderStorageRequest) -> Result<GcsConfig, crate::Error> {
+            let mut config = build_perimeter_config(self.container.endpoint(), &request.state_prefix, request.codec);
+            if let Some(list_page_size) = request.list_page_size {
+                config = config.with_list_page_size(list_page_size)?;
+            }
+            if let Some(request_timeout) = request.request_timeout {
+                config = config.with_request_timeout(request_timeout);
+            }
+
+            Ok(config)
         }
     }
 
@@ -389,18 +467,23 @@ mod gcs {
             &self,
             request: &ProviderStorageRequest,
         ) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
-            let mut config = build_perimeter_config(self.container.endpoint(), &request.state_prefix, request.codec);
-            if let Some(list_page_size) = request.list_page_size {
-                config = config.with_list_page_size(list_page_size)?;
-            }
-            if let Some(request_timeout) = request.request_timeout {
-                config = config.with_request_timeout(request_timeout);
-            }
+            let config = self.build_request_config(request)?;
 
             Ok(
                 Arc::new(GcsBackend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?)
                     as Arc<dyn Storage>,
             )
+        }
+
+        async fn build_backend(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<Box<dyn Backend>, Box<dyn std::error::Error>> {
+            let config = self.build_request_config(request)?;
+            let storage =
+                GcsBackend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?;
+
+            Ok(Box::new(storage.into_store()))
         }
 
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
@@ -437,6 +520,18 @@ mod gcs {
 
             keys.sort();
             Ok(keys)
+        }
+
+        async fn read_state_object(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            // `/` in an object name is escaped in the path segment; state keys carry nothing else
+            // that needs it.
+            let url = format!(
+                "{}/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o/{}?alt=media",
+                self.container.endpoint(),
+                key.replace('/', "%2F")
+            );
+
+            Ok(self.probe.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
         }
     }
 }

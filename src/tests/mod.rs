@@ -24,6 +24,7 @@ mod job_handle_read_test;
 mod job_iterations_test;
 #[cfg(feature = "storage-azure")]
 mod list_boundary_azure_test;
+mod listing_metadata_test;
 mod metrics_sink_test;
 mod poll_scheduling_test;
 mod pool_poll_schedule_test;

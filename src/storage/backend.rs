@@ -25,6 +25,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
 use crate::infra::metrics::MetricsSink;
@@ -69,6 +70,17 @@ pub(crate) struct ListedObject {
     /// it answers for the absence itself: a backend has no basis for deciding whether an entry
     /// without a version is a state object, and only `find_job_meta` reads the version at all.
     pub version: Option<String>,
+    /// When the provider says the object was last written, absent where the listing left it out.
+    /// Providers answer in whole seconds or finer, so two objects written within one second can
+    /// carry the same instant.
+    // Read by the job state reader, which reports it to a console; until that reader lands the
+    // library build has no reader of this field and only the tests look at it.
+    #[allow(dead_code)]
+    pub last_modified: Option<DateTime<Utc>>,
+    /// Length of the object in bytes, absent where the listing left it out.
+    // Read by the job state reader together with `last_modified`.
+    #[allow(dead_code)]
+    pub size: Option<u64>,
 }
 
 /// One page of a listing.

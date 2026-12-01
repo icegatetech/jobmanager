@@ -568,6 +568,8 @@ impl Backend for GcsBackend {
                         .map(|item| ListedObject {
                             key: item.name,
                             version: Some(item.generation),
+                            last_modified: item.updated,
+                            size: item.size,
                         })
                         .collect(),
                     next_cursor: listed_page.next_page_token.filter(|token| !token.is_empty()),

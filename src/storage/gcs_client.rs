@@ -12,6 +12,7 @@
 //! neither repeats a request nor splits a transfer on its own, so one call here is one request - the
 //! invariant on what a call of `Storage` may cost in `AGENTS.md`.
 
+use chrono::{DateTime, Utc};
 use google_cloud_auth::credentials::{CacheableResource, Credentials};
 use reqwest::{Client, RequestBuilder, Url, redirect};
 use serde::Deserialize;
@@ -28,14 +29,32 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// One object as the JSON API describes it.
 ///
-/// Only the two fields this crate uses are declared. A client that declared more broke on this very
+/// Only the fields this crate uses are declared. A client that declared more broke on this very
 /// API: `selfLink` is documented and absent from what the emulator answers, and a field the answer
-/// does not carry fails the whole parse.
+/// does not carry fails the whole parse - which is why the two a listing reports for information,
+/// `updated` and `size`, are optional.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StateObjectMeta {
     pub name: String,
     pub generation: String,
+    /// RFC 3339 instant of the last write.
+    #[serde(default)]
+    pub updated: Option<DateTime<Utc>>,
+    /// Length in bytes, which the API spells as a decimal string.
+    #[serde(default, deserialize_with = "deserialize_decimal_size")]
+    pub size: Option<u64>,
+}
+
+/// Reads a length the JSON API spells as a string of digits. A value that is not one fails the
+/// parse of the page: a size nobody can trust is worse than none.
+fn deserialize_decimal_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|digits| digits.parse().map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 /// One page of a listing as the JSON API answers it.

@@ -13,6 +13,7 @@ use aws_sdk_s3::{
     types::{Delete, ObjectIdentifier},
 };
 use aws_types::{SdkConfig, service_config::ServiceConfigKey};
+use chrono::DateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -649,6 +650,10 @@ impl Backend for S3Backend {
                 object.key().map(|key| ListedObject {
                     key: key.to_string(),
                     version: object.e_tag().map(normalize_etag),
+                    last_modified: object
+                        .last_modified()
+                        .and_then(|instant| DateTime::from_timestamp(instant.secs(), instant.subsec_nanos())),
+                    size: object.size().and_then(|size| u64::try_from(size).ok()),
                 })
             })
             .collect();
