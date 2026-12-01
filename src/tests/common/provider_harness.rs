@@ -248,9 +248,9 @@ mod s3 {
             request: &ProviderStorageRequest,
         ) -> Result<Box<dyn Backend>, Box<dyn std::error::Error>> {
             let config = self.build_perimeter_config(request)?;
-            let storage = S3Backend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?;
+            let (store, _) = S3Backend::connect(&config, Arc::clone(&request.metrics)).await?;
 
-            Ok(Box::new(storage.into_store()))
+            Ok(Box::new(store))
         }
 
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
@@ -452,10 +452,9 @@ mod azure {
             request: &ProviderStorageRequest,
         ) -> Result<Box<dyn Backend>, Box<dyn std::error::Error>> {
             let config = self.build_perimeter_config(request)?;
-            let storage =
-                AzureBackend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?;
+            let (store, _) = AzureBackend::connect(&config, Arc::clone(&request.metrics)).await?;
 
-            Ok(Box::new(storage.into_store()))
+            Ok(Box::new(store))
         }
 
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
@@ -668,10 +667,9 @@ mod gcs {
             request: &ProviderStorageRequest,
         ) -> Result<Box<dyn Backend>, Box<dyn std::error::Error>> {
             let config = self.build_request_config(request)?;
-            let storage =
-                GcsBackend::build(config, Arc::clone(&request.registry), Arc::clone(&request.metrics)).await?;
+            let (store, _) = GcsBackend::connect(&config, Arc::clone(&request.metrics)).await?;
 
-            Ok(Box::new(storage.into_store()))
+            Ok(Box::new(store))
         }
 
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
