@@ -389,13 +389,15 @@ impl IterationListing {
         self.codec
     }
 
-    /// When the store says the object was last written, `None` where the listing left it out. Some
-    /// providers answer in whole seconds, so two writes within one second can carry one instant.
+    /// When the store says the object was last written, `None` where the listing left it out or
+    /// named one that does not read as an instant. Some providers answer in whole seconds, so two
+    /// writes within one second can carry one instant.
     pub const fn last_modified(&self) -> Option<DateTime<Utc>> {
         self.last_modified
     }
 
-    /// Length of the object in bytes, `None` where the listing left it out.
+    /// Length of the object in bytes, `None` where the listing left it out or named one that does
+    /// not read as a length.
     pub const fn size(&self) -> Option<u64> {
         self.size
     }

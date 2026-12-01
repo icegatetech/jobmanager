@@ -39,22 +39,28 @@ pub(crate) struct StateObjectMeta {
     pub name: String,
     pub generation: String,
     /// RFC 3339 instant of the last write.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "StateObjectMeta::deserialize_informational_field")]
     pub updated: Option<DateTime<Utc>>,
     /// Length in bytes, which the API spells as a decimal string.
-    #[serde(default, deserialize_with = "deserialize_decimal_size")]
+    #[serde(default, deserialize_with = "StateObjectMeta::deserialize_informational_field")]
     pub size: Option<u64>,
 }
 
-/// Reads a length the JSON API spells as a string of digits. A value that is not one fails the
-/// parse of the page: a size nobody can trust is worse than none.
-fn deserialize_decimal_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)?
-        .map(|digits| digits.parse().map_err(serde::de::Error::custom))
-        .transpose()
+impl StateObjectMeta {
+    /// Reads a field the JSON API spells as a string - `updated` and `size` - as `None` when it is
+    /// absent, is not a string, or does not parse. The page they arrive on also feeds the worker's
+    /// poll and cleanup, which read neither of them, so a value nobody can trust is dropped rather
+    /// than failing the page.
+    fn deserialize_informational_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: std::str::FromStr,
+    {
+        Ok(Option::<serde_json::Value>::deserialize(deserializer)?
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse().ok()))
+    }
 }
 
 /// One page of a listing as the JSON API answers it.
@@ -396,16 +402,42 @@ mod tests {
         assert!(page.next_page_token.is_none());
     }
 
-    /// The two fields this crate reads, out of an answer carrying the ones it does not.
+    /// The fields this crate reads, out of an answer carrying the ones it does not.
     #[test]
     fn an_object_parses_out_of_an_answer_carrying_fields_this_crate_ignores() {
         let meta: StateObjectMeta = serde_json::from_slice(
             br#"{"kind":"storage#object","name":"jobs/job/state-1.json","generation":"1789314575620",
-                 "metageneration":"1","size":"7","etag":"CIS="}"#,
+                 "metageneration":"1","size":"7","updated":"2026-12-01T10:20:30.123Z","etag":"CIS="}"#,
         )
         .expect("an answer of the JSON API must parse");
 
         assert_eq!(meta.name, "jobs/job/state-1.json");
         assert_eq!(meta.generation, "1789314575620");
+        assert_eq!(meta.size, Some(7));
+        assert_eq!(
+            meta.updated,
+            DateTime::from_timestamp(1_796_120_430, 123_000_000),
+            "2026-12-01T10:20:30.123Z"
+        );
+    }
+
+    /// The listing page feeds the worker's poll and cleanup too, which read neither field, so a
+    /// value of either that does not parse - wrong digits, a wrong type, an instant nobody can
+    /// read - drops that field alone rather than failing the page.
+    #[test]
+    fn a_listed_object_whose_size_or_updated_does_not_parse_lists_without_them() {
+        let page: ListedObjectsPage = serde_json::from_slice(
+            br#"{"items":[
+                {"name":"jobs/job/state-1.json","generation":"1","size":"seven","updated":"yesterday"},
+                {"name":"jobs/job/state-2.json","generation":"2","size":-7,"updated":17}
+            ]}"#,
+        )
+        .expect("a page whose informational fields do not parse must still parse");
+
+        assert_eq!(page.items.len(), 2);
+        for item in &page.items {
+            assert_eq!((item.size, item.updated), (None, None), "{}", item.name);
+        }
+        assert_eq!(page.items[1].generation, "2");
     }
 }

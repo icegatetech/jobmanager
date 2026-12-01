@@ -72,11 +72,12 @@ pub(crate) struct ListedObject {
     /// it answers for the absence itself: a backend has no basis for deciding whether an entry
     /// without a version is a state object, and only `find_job_meta` reads the version at all.
     pub version: Option<String>,
-    /// When the provider says the object was last written, absent where the listing left it out.
-    /// Providers answer in whole seconds or finer, so two objects written within one second can
-    /// carry the same instant.
+    /// When the provider says the object was last written, absent where the listing left it out or
+    /// named one that does not read as an instant. Providers answer in whole seconds or finer, so
+    /// two objects written within one second can carry the same instant.
     pub last_modified: Option<DateTime<Utc>>,
-    /// Length of the object in bytes, absent where the listing left it out.
+    /// Length of the object in bytes, absent where the listing left it out or named one that does
+    /// not read as a length.
     pub size: Option<u64>,
 }
 
