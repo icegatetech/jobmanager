@@ -56,7 +56,7 @@ impl From<&str> for JobCode {
 /// Job lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum JobStatus {
+pub enum JobStatus {
     /// New job created or new iteration started - tasks can be picked up for work.
     ///
     /// Entry state of every iteration. May move to `Running` or `Failed`.

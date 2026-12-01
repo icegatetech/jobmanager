@@ -150,10 +150,10 @@ pub use uuid::Uuid;
 // backends, the config structs the builder fills in - stays crate-internal, because the builder
 // took over their construction and `Storage` itself is not public (see `storage/mod.rs`).
 pub use crate::core::error::{Error, Result, TaskError};
-pub use crate::core::job::{DEFAULT_ITERATION_RETENTION, IterationVerdict, JobCode, TaskLimits};
+pub use crate::core::job::{DEFAULT_ITERATION_RETENTION, IterationVerdict, JobCode, JobStatus, TaskLimits};
 pub use crate::core::task::{
     DEFAULT_LIFETIME_MULTIPLIER, DEFAULT_MAX_ATTEMPTS, DependencyTolerance, FAILED_TASK_RETRY_PAUSE, ImmutableTask,
-    TaskCode, TaskDefinition, TaskRef, TaskResolution, TaskRetry,
+    SkipCause, TaskCode, TaskCondition, TaskDefinition, TaskRef, TaskResolution, TaskRetry, TaskStatus,
 };
 pub use crate::execution::builder::{JobBuilder, JobsManagerBuilder};
 pub use crate::execution::executor::{TaskExecutor, TaskOutcome, TaskResult, task_fn};
