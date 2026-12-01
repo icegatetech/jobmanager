@@ -2,11 +2,15 @@ use std::{any::Any, collections::HashMap, future::Future, panic::AssertUnwindSaf
 
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
+#[cfg(feature = "trace-otel")]
+use opentelemetry::trace::TraceContextExt;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument, Span, debug, error, info, warn};
+#[cfg(feature = "trace-otel")]
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 use crate::core::error::{InternalError, JobError};
@@ -85,13 +89,14 @@ pub(crate) struct WorkerContext {
     pub(crate) finished_iterations: Arc<dyn FinishedIterationSink>,
 }
 
-/// A task whose start [`Worker::start_task`] wrote, together with the state that write stored. The
-/// state is the worker's alone: whoever holds a started task only hands it back to
-/// [`Worker::execute_task`].
+/// A task whose start [`Worker::start_task`] wrote, together with the state that write stored and
+/// the span its execution runs in. Both are the worker's alone: whoever holds a started task only
+/// hands it back to [`Worker::execute_task`].
 pub(crate) struct StartedTask {
     // Do not publish; it needs to be passed to `execution` in `Worker`.
     job: Job,
     task_id: Uuid,
+    execution_span: Span,
 }
 
 impl StartedTask {
@@ -454,6 +459,14 @@ impl Worker {
 
         debug!("Task '{}' started", task_id);
 
+        // Created before the start is written, so that the write marking the task started also
+        // carries the trace its execution runs in, and a worker dying mid-execution leaves it behind.
+        let execution_span = self.build_execution_span(&job, task_id, &task_code);
+        #[cfg(feature = "trace-otel")]
+        if let Some(trace_id) = Self::find_trace_id(&execution_span) {
+            job.record_task_execution_trace(&task_id, trace_id)?;
+        }
+
         let task_id_clone = task_id;
         let worker_id = self.id;
         let metrics = self.metrics.clone();
@@ -498,60 +511,81 @@ impl Worker {
             // A walk over the state the write returned: a merge may have brought in tasks the pick
             // never saw, and a deadline or a retry pause may have run out while the write was in flight.
             has_pickable_task_left: job.has_pickable_task(),
-            started_task: StartedTask { job, task_id },
+            started_task: StartedTask {
+                job,
+                task_id,
+                execution_span,
+            },
         })
     }
 
-    /// Executes a task whose start [`Self::start_task`] wrote, and saves the result it ended with.
-    /// `None` when the execution was cancelled or failed before it ended with a state; the failure
-    /// is logged here.
-    #[allow(clippy::map_unwrap_or)]
-    #[tracing::instrument(
-        skip(self, started_task, cancel_token),
-        fields(
+    /// The span an execution of `task_id` runs in. A root of its own, as the poll that starts the
+    /// task is: a child would hold that poll's span open until the execution ends.
+    fn build_execution_span(&self, job: &Job, task_id: Uuid, task_code: &TaskCode) -> Span {
+        tracing::info_span!(
+            parent: None,
+            "execute_task",
             worker_id = %self.id,
-            job_code = %started_task.job.code(),
-            job_id = %started_task.job.id(),
-            iter = started_task.job.iter_num(),
-            task_id = %started_task.task_id,
-            task_code = %started_task
-                .job
-                .get_task(&started_task.task_id)
-                .map(|task| task.code().clone())
-                .unwrap_or_else(|_| TaskCode::new("unknown"))
+            job_code = %job.code(),
+            job_id = %job.id(),
+            iter = job.iter_num(),
+            task_id = %task_id,
+            task_code = %task_code,
         )
-    )]
+    }
+
+    /// The trace the OpenTelemetry layer gave `span`, as a W3C trace id; `None` when no such layer
+    /// saw the span, which leaves it without a valid one.
+    #[cfg(feature = "trace-otel")]
+    fn find_trace_id(span: &Span) -> Option<String> {
+        let context = span.context();
+        let otel_span = context.span();
+        let span_context = otel_span.span_context();
+        span_context.is_valid().then(|| span_context.trace_id().to_string())
+    }
+
+    /// Executes a task whose start [`Self::start_task`] wrote, in the span that start created, and
+    /// saves the result it ended with. `None` when the execution was cancelled or failed before it
+    /// ended with a state; the failure is logged here.
     pub(crate) async fn execute_task(
         &self,
         started_task: StartedTask,
         cancel_token: &CancellationToken,
     ) -> Option<ExecutionEnd> {
-        let StartedTask { job, task_id } = started_task;
-        let execution = async {
-            let ExecutorRun { mut job, result } = self.run_task_executor(job, task_id, cancel_token).await?;
-            match result {
-                ExecutorResult::Returned(outcome) => {
-                    let resolution = self.apply_executor_outcome(&mut job, task_id, outcome)?;
-                    self.save_task(job, task_id, resolution, cancel_token).await
+        let StartedTask {
+            job,
+            task_id,
+            execution_span,
+        } = started_task;
+        async move {
+            let execution = async {
+                let ExecutorRun { mut job, result } = self.run_task_executor(job, task_id, cancel_token).await?;
+                match result {
+                    ExecutorResult::Returned(outcome) => {
+                        let resolution = self.apply_executor_outcome(&mut job, task_id, outcome)?;
+                        self.save_task(job, task_id, resolution, cancel_token).await
+                    }
+                    // The state returned shows the task takeable: waiting for the poll interval
+                    // before a takeover that is already due would only delay it.
+                    ExecutorResult::ReleasedByDeadline => Ok(ExecutionEnd::TaskEnded {
+                        has_pickable_task_left: job.has_pickable_task(),
+                    }),
                 }
-                // The state returned shows the task takeable: waiting for the poll interval before a
-                // takeover that is already due would only delay it.
-                ExecutorResult::ReleasedByDeadline => Ok(ExecutionEnd::TaskEnded {
-                    has_pickable_task_left: job.has_pickable_task(),
-                }),
-            }
-        };
-        match execution.await {
-            Ok(execution_end) => Some(execution_end),
-            Err(InternalError::Cancelled) => {
-                debug!("Task execution cancelled");
-                None
-            }
-            Err(e) => {
-                error!("Failed to execute task: {}", e);
-                None
+            };
+            match execution.await {
+                Ok(execution_end) => Some(execution_end),
+                Err(InternalError::Cancelled) => {
+                    debug!("Task execution cancelled");
+                    None
+                }
+                Err(e) => {
+                    error!("Failed to execute task: {}", e);
+                    None
+                }
             }
         }
+        .instrument(execution_span)
+        .await
     }
 
     /// Runs the executor of `task_id` until it returns, and takes back the state its job handle

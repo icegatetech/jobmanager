@@ -656,6 +656,9 @@ pub(crate) struct Task {
     retry: TaskRetry,
     tolerance: DependencyTolerance,
     depends_on: Vec<Uuid>,
+    /// Trace id of the execution the latest start began, as the tracing that execution runs in
+    /// names it; `None` when no trace was recorded for it, or the task was never started.
+    execution_trace_id: Option<String>,
 }
 
 /// What a task that already has a history is rebuilt from.
@@ -682,6 +685,7 @@ pub(crate) struct RestoredTask {
     pub(crate) retry: TaskRetry,
     pub(crate) tolerance: DependencyTolerance,
     pub(crate) depends_on: Vec<Uuid>,
+    pub(crate) execution_trace_id: Option<String>,
 }
 
 impl Task {
@@ -728,6 +732,7 @@ impl Task {
             retry: TaskRetry::default(),
             tolerance: task_def.tolerance(),
             depends_on,
+            execution_trace_id: None,
         }
     }
 
@@ -757,6 +762,7 @@ impl Task {
             retry: fields.retry,
             tolerance: fields.tolerance,
             depends_on: fields.depends_on,
+            execution_trace_id: fields.execution_trace_id,
         }
     }
 
@@ -850,6 +856,10 @@ impl Task {
 
     pub(crate) fn depends_on(&self) -> &[Uuid] {
         &self.depends_on
+    }
+
+    pub(crate) fn execution_trace_id(&self) -> Option<&str> {
+        self.execution_trace_id.as_deref()
     }
 
     // State checks. The two deadline predicates take the moment to judge by, so the verdict built
@@ -1101,8 +1111,18 @@ impl Task {
         if !is_takeover {
             self.attempt += 1;
         }
+        // A trace names one execution and this start begins another, which may go without one: the
+        // trace of the execution before must not pass for it.
+        self.execution_trace_id = None;
 
         Ok(())
+    }
+
+    /// Records `trace_id`, a W3C trace id, as the trace of the execution the latest start began.
+    /// The next start drops it.
+    #[cfg(feature = "trace-otel")]
+    pub(crate) fn record_execution_trace(&mut self, trace_id: String) {
+        self.execution_trace_id = Some(trace_id);
     }
 
     /// Stores `output` as the task's result.
@@ -1655,6 +1675,7 @@ mod tests {
             retry: TaskRetry::WhileBudgetLasts,
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
+            execution_trace_id: None,
         }
     }
 
@@ -1708,6 +1729,27 @@ mod tests {
 
         assert_eq!(task.attempt(), 2);
         assert_eq!(task.lifetime_deadline_at(), lifetime_deadline);
+    }
+
+    /// A trace names one execution, so a start drops the trace of the execution before it: a takeover
+    /// that records no trace of its own must not pass on the one of the execution it took over.
+    #[test]
+    fn a_start_drops_the_trace_of_the_execution_before_it() {
+        let now = Utc::now();
+        let mut task = Task::restore(RestoredTask {
+            status: TaskStatus::Started,
+            processing_by_worker: Some(Uuid::from_u128(1)),
+            started_at: Some(now - Duration::seconds(10)),
+            deadline_at: Some(now - Duration::seconds(1)),
+            lifetime_deadline_at: Some(now + Duration::seconds(20)),
+            attempt: 1,
+            execution_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string()),
+            ..restored_task_fields()
+        });
+
+        task.start(Uuid::from_u128(4)).unwrap();
+
+        assert_eq!(task.execution_trace_id(), None);
     }
 
     /// The parent lives no longer than the execution that created the task, so restoring one takes

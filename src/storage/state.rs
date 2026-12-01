@@ -58,6 +58,9 @@ pub(crate) struct StoredTask {
     tolerance: DependencyTolerance,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     depends_on: Vec<Uuid>,
+    /// Absent from an object written before tasks carried a trace, which reads as no trace recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_trace_id: Option<String>,
 }
 
 impl StoredTask {
@@ -82,6 +85,7 @@ impl StoredTask {
             retry: task.retry(),
             tolerance: task.tolerance(),
             depends_on: task.depends_on().to_vec(),
+            execution_trace_id: task.execution_trace_id().map(str::to_string),
         }
     }
 
@@ -107,6 +111,7 @@ impl StoredTask {
             retry: self.retry,
             tolerance: self.tolerance,
             depends_on: self.depends_on,
+            execution_trace_id: self.execution_trace_id,
         })
     }
 }
@@ -251,6 +256,7 @@ mod tests {
     use super::*;
     use crate::core::task::SkipCause;
     use crate::core::task::{DEFAULT_MAX_ATTEMPTS, TaskDefinition};
+    use crate::storage::state_codec::JobStateCodecKind;
 
     const TIMEOUT: Duration = Duration::seconds(5);
 
@@ -475,5 +481,74 @@ mod tests {
         let job = restore_job_from(&stored_job_json_with_bounds());
 
         assert_eq!(*persisted_copy_of(&job).metadata(), HashMap::new());
+    }
+
+    /// A W3C trace id, written as the reader hands it out.
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    /// The job `stored_bytes` holds, decoded by `codec` as a backend decodes it.
+    fn restore_job_through(codec: JobStateCodecKind, stored_bytes: &[u8]) -> Job {
+        codec
+            .codec()
+            .deserialize(stored_bytes)
+            .expect("the stored state must decode")
+            .into_job(None, None, TaskLimits::default(), FIXTURE_VERSION)
+    }
+
+    /// An object written before tasks carried a trace id has no such field at all, and has to read
+    /// as a task whose execution recorded no trace - under both codecs - rather than fail to decode.
+    #[test]
+    fn state_without_trace_id_reads_as_none() {
+        let json_bytes = stored_job_json_with_bounds().into_bytes();
+        let cbor_bytes = JobStateCodecKind::Cbor
+            .codec()
+            .serialize(&serde_json::from_slice::<StoredJob>(&json_bytes).expect("the stored state must parse"))
+            .expect("the state must encode");
+
+        for (codec, stored_bytes) in [
+            (JobStateCodecKind::Json, json_bytes),
+            (JobStateCodecKind::Cbor, cbor_bytes),
+        ] {
+            assert!(
+                !stored_bytes
+                    .windows(b"execution_trace_id".len())
+                    .any(|window| window == b"execution_trace_id"),
+                "{codec:?}: the fixture must be an object without the field"
+            );
+
+            let job = restore_job_through(codec, &stored_bytes);
+
+            let task = job.tasks_as_iter().next().expect("the state declares one task");
+            assert_eq!(task.execution_trace_id(), None, "{codec:?}");
+        }
+    }
+
+    /// The trace id is what links a task to the trace of its latest execution, so it has to come
+    /// back from either codec exactly as it is stored, under the key the object names it by.
+    #[test]
+    fn a_stored_trace_id_reads_back_under_both_codecs() {
+        let job = restore_job_from(&stored_job_json(
+            "completed",
+            &format!(r#", "timeout_ms": 5000, "max_lifetime_ms": 7000, "execution_trace_id": "{TRACE_ID}""#),
+        ));
+        let task_id = *job.tasks_as_iter().next().expect("the state declares one task").id();
+
+        for codec in [JobStateCodecKind::Json, JobStateCodecKind::Cbor] {
+            let stored_bytes = codec
+                .codec()
+                .serialize(&StoredJob::from_job(&job))
+                .expect("the state must encode");
+
+            let stored = restore_job_through(codec, &stored_bytes);
+
+            assert_eq!(
+                stored
+                    .find_task(&task_id)
+                    .expect("the task must survive the save")
+                    .execution_trace_id(),
+                Some(TRACE_ID),
+                "{codec:?}"
+            );
+        }
     }
 }

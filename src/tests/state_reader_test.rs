@@ -16,23 +16,20 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::common::counting_metrics::CountingMetrics;
-use super::common::manager_env::ManagerEnv;
 use super::common::provider_harness::{ProviderHarness, ProviderStorageRequest};
+use super::common::stored_run::{
+    CODECS, build_job_definition, build_reader, build_state_prefix, read_newest_iteration, start_pool,
+};
 use super::common::waiting::wait_until;
 use super::common::{UnusedJobRegistry, persist_completed_iterations};
 use crate::core::error::Error;
-use crate::core::job::{JobCode, JobDefinition, JobDefinitionId, JobStatus, TaskLimits};
-use crate::core::registry::JobRegistry;
+use crate::core::job::{JobCode, JobStatus};
 use crate::core::task::{TaskCode, TaskCondition, TaskDefinition, TaskStatus};
-use crate::execution::executor::{TaskExecutor, TaskOutcome, task_fn};
-use crate::execution::jobs_manager::JobsManagerConfig;
+use crate::execution::executor::{TaskOutcome, task_fn};
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
-use crate::storage::reader::{IterationListing, JobListing, JobRun, JobStateReader};
+use crate::storage::Storage;
+use crate::storage::reader::{IterationListing, JobListing};
 use crate::storage::state_codec::JobStateCodecKind;
-use crate::storage::{JobDefinitionRegistry, Storage};
-
-/// Both codecs a state object can be written with.
-const CODECS: [JobStateCodecKind; 2] = [JobStateCodecKind::Json, JobStateCodecKind::Cbor];
 
 /// Deadline of the tasks a pool runs below: far longer than any case waits, so no deadline passes
 /// while a case reads, and the moment a verdict is judged at is the one the case names.
@@ -43,11 +40,6 @@ const TASK_OUTPUT: &[u8] = b"done";
 
 /// Container neither the harness nor the case creates.
 const ABSENT_CONTAINER_NAME: &str = "state-reader-absent";
-
-/// Prefix the state of one codec is kept under, so the two runs of a case never meet.
-fn build_state_prefix(scenario: &str, codec: JobStateCodecKind) -> String {
-    format!("{scenario}-{}", format!("{codec:?}").to_lowercase())
-}
 
 /// Store the case writes state through, recording nothing: what the reader is asked is all a case
 /// counts.
@@ -66,96 +58,8 @@ async fn build_state_writer(
         .await
 }
 
-/// The reader under test over `state_prefix`, its requests reported to `metrics`.
-///
-/// Configured with JSON whatever the state was written with - see the module comment - and with a
-/// registry that refuses every lookup, because a reader has no job definitions to look up.
-async fn build_reader(
-    harness: &dyn ProviderHarness,
-    state_prefix: &str,
-    metrics: Arc<dyn MetricsSink>,
-) -> Result<JobStateReader, Box<dyn std::error::Error>> {
-    harness
-        .build_reader(&ProviderStorageRequest::new(
-            state_prefix,
-            JobStateCodecKind::Json,
-            Arc::new(UnusedJobRegistry),
-            metrics,
-        ))
-        .await
-}
-
 fn collect_iter_nums(iterations: &[IterationListing]) -> Vec<u64> {
     iterations.iter().map(IterationListing::iter_num).collect()
-}
-
-/// One iteration of a job whose tasks are `task_defs`, each run by `executor`.
-fn build_job_definition(
-    job_code: &JobCode,
-    task_defs: Vec<TaskDefinition>,
-    executor: &Arc<dyn TaskExecutor>,
-) -> Result<JobDefinition, Error> {
-    JobDefinition::new(
-        JobDefinitionId::new(),
-        job_code.clone(),
-        task_defs.into_iter().map(|task_def| (task_def, Arc::clone(executor))).collect(),
-        Vec::new(),
-        Vec::new(),
-        TaskLimits::default(),
-    )?
-    .with_max_iterations(1)
-}
-
-/// One worker running `job_def` over the store under `state_prefix`, reporting to `metrics`.
-///
-/// One worker is what makes the states below reachable at all: a second would take over the task
-/// the expired-lease case holds, and start the retry the retrying case stops short of.
-async fn start_pool(
-    harness: &dyn ProviderHarness,
-    state_prefix: &str,
-    codec: JobStateCodecKind,
-    job_def: JobDefinition,
-    metrics: Arc<dyn MetricsSink>,
-) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
-    let job_registry = Arc::new(JobRegistry::new(vec![job_def.clone()])?);
-    let storage = harness
-        .build_storage(&ProviderStorageRequest::new(
-            state_prefix,
-            codec,
-            Arc::clone(&job_registry) as Arc<dyn JobDefinitionRegistry>,
-            Arc::new(NoopMetrics),
-        ))
-        .await?;
-
-    ManagerEnv::with_metrics(
-        storage,
-        JobsManagerConfig {
-            worker_count: 1,
-            scheduler_config: super::common::build_poll_schedule_config(Duration::from_millis(20), Duration::ZERO),
-            ..Default::default()
-        },
-        job_registry,
-        vec![job_def],
-        metrics,
-    )
-}
-
-/// The newest iteration of `job_code`, read whole: the one listing and the one read a console makes
-/// for a run page.
-async fn read_newest_iteration(
-    reader: &JobStateReader,
-    job_code: &JobCode,
-) -> Result<JobRun, Box<dyn std::error::Error>> {
-    let cancel_token = CancellationToken::new();
-    let iterations = reader.list_iterations(job_code, &cancel_token).await?;
-    let newest = iterations
-        .first()
-        .ok_or_else(|| format!("no iteration of {job_code} is listed"))?;
-
-    Ok(reader
-        .read_iteration(job_code, newest, &cancel_token)
-        .await?
-        .ok_or_else(|| format!("the listed iteration {} of {job_code} is not stored", newest.iter_num()))?)
 }
 
 /// Every job under the prefix is listed once, with every iteration the listing named, newest first.

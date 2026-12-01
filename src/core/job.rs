@@ -863,6 +863,18 @@ impl Job {
         Ok(())
     }
 
+    /// Records `trace_id`, a W3C trace id, as the trace of the execution the latest start of
+    /// `task_id` began.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::TaskNotFound`] if the job does not hold the task.
+    #[cfg(feature = "trace-otel")]
+    pub(crate) fn record_task_execution_trace(&mut self, task_id: &Uuid, trace_id: String) -> Result<(), JobError> {
+        Arc::make_mut(self.get_task_arc_mut(task_id)?).record_execution_trace(trace_id);
+        Ok(())
+    }
+
     /// Stores `output` as the result of `task_id` on behalf of `worker_id`.
     ///
     /// # Errors
@@ -1809,6 +1821,7 @@ mod tests {
             retry: TaskRetry::WhileBudgetLasts,
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
+            execution_trace_id: None,
         }
     }
 

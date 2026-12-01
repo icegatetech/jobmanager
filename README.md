@@ -158,12 +158,13 @@ repeats.
 
 ## Features
 
-| Feature         | Default | What it brings                                                                                         |
-|-----------------|---------|--------------------------------------------------------------------------------------------------------|
-| `storage-s3`    | yes     | `.s3(config)`, `JobStateReader::s3` and the `aws-sdk-s3` / `aws-config` dependencies                   |
-| `storage-azure` | no      | `.azure(config)`, `JobStateReader::azure` and the `azure_storage_blob` / `azure_core` dependencies     |
-| `storage-gcs`   | no      | `.gcs(config)`, `JobStateReader::gcs` and the `google-cloud-auth` / `reqwest` / `http` dependencies    |
-| `metrics-otel`  | no      | `OtelMetrics`, the `MetricsSink` implementation over OpenTelemetry, and the `opentelemetry` dependency |
+| Feature         | Default | What it brings                                                                                                                                                                       |
+|-----------------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `storage-s3`    | yes     | `.s3(config)`, `JobStateReader::s3` and the `aws-sdk-s3` / `aws-config` dependencies                                                                                                 |
+| `storage-azure` | no      | `.azure(config)`, `JobStateReader::azure` and the `azure_storage_blob` / `azure_core` dependencies                                                                                   |
+| `storage-gcs`   | no      | `.gcs(config)`, `JobStateReader::gcs` and the `google-cloud-auth` / `reqwest` / `http` dependencies                                                                                  |
+| `metrics-otel`  | no      | `OtelMetrics`, the `MetricsSink` implementation over OpenTelemetry, and the `opentelemetry` dependency                                                                               |
+| `trace-otel`    | no      | the trace id each task start records from a `tracing-opentelemetry` layer, which `TaskRun::execution_trace_id` reads, and the `opentelemetry` / `tracing-opentelemetry` dependencies |
 
 At least one storage backend feature must be selected — `storage-s3`, `storage-azure` or
 `storage-gcs` — and a selection with none fails to compile with a message saying so. `.in_memory()`
@@ -181,8 +182,8 @@ are written to a `MetricsSink`. Nothing is recorded until one is registered with
 `.metrics(...)`. `OtelMetrics` implements it on top of OpenTelemetry and takes a `Meter` you own, so
 the `metrics-otel` feature is only useful to a consumer that already depends on `opentelemetry`.
 
-Without that feature the `opentelemetry` dependency is absent from your tree while every measurement
-still reaches a sink of your own.
+Without that feature, and without `trace-otel`, the `opentelemetry` dependency is absent from your
+tree while every measurement still reaches a sink of your own.
 
 ## Status
 

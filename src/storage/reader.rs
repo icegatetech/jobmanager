@@ -573,13 +573,15 @@ impl TaskRun {
         self.task.output()
     }
 
-    /// Trace id of the task's latest execution, `None` where none was recorded. No worker records
-    /// one yet, so every task answers `None`.
-    // `self` goes unread because the state holds no trace id to read; the field arrives with the
-    // worker that records it.
-    #[allow(clippy::unused_self)]
-    pub const fn execution_trace_id(&self) -> Option<&str> {
-        None
+    /// Trace id of the task's latest execution, a W3C trace id of 32 lowercase hexadecimal digits,
+    /// stored by the same write that marked the task started - so a task whose worker died while
+    /// its executor ran still names the trace that execution ran in.
+    ///
+    /// `None` before the first start, and where none was recorded or kept: the worker that made the
+    /// latest start was built without the `trace-otel` feature or ran without an OpenTelemetry layer
+    /// over its `tracing` spans, or a worker that predates the trace id has written the state since.
+    pub fn execution_trace_id(&self) -> Option<&str> {
+        self.task.execution_trace_id()
     }
 
     /// What the task's state means at `now`, by the rules the workers act on. The moment is the
