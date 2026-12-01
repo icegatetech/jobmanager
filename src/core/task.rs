@@ -2033,15 +2033,22 @@ mod tests {
         })
     }
 
-    /// A task refused at `refused_at`, having spent `attempt` of a budget of `max_attempts`.
-    fn refused_task(attempt: u32, max_attempts: u32, retry: TaskRetry, refused_at: DateTime<Utc>) -> Task {
+    /// A task refused at `refused_at`, having spent `attempt` of a budget of `max_attempts`, whose
+    /// maximum lifetime ends at `lifetime_deadline_at`.
+    fn refused_task(
+        attempt: u32,
+        max_attempts: u32,
+        retry: TaskRetry,
+        refused_at: DateTime<Utc>,
+        lifetime_deadline_at: DateTime<Utc>,
+    ) -> Task {
         Task::restore(RestoredTask {
             status: TaskStatus::Failed,
             processing_by_worker: Some(Uuid::from_u128(1)),
             started_at: Some(refused_at - Duration::seconds(1)),
             completed_at: Some(refused_at),
             deadline_at: Some(refused_at + Duration::seconds(4)),
-            lifetime_deadline_at: Some(judged_moment() + Duration::seconds(20)),
+            lifetime_deadline_at: Some(lifetime_deadline_at),
             attempt,
             max_attempts,
             resolution_reason: "refused".to_string(),
@@ -2110,6 +2117,7 @@ mod tests {
             5,
             TaskRetry::WhileBudgetLasts,
             judged_moment() - Duration::seconds(10),
+            judged_moment() + Duration::seconds(20),
         );
 
         assert_eq!(
@@ -2121,7 +2129,13 @@ mod tests {
     /// The pause holds the next start back, not whether there is one.
     #[test]
     fn failed_task_within_its_retry_pause_is_retry_pending() {
-        let task = refused_task(2, 5, TaskRetry::WhileBudgetLasts, judged_moment());
+        let task = refused_task(
+            2,
+            5,
+            TaskRetry::WhileBudgetLasts,
+            judged_moment(),
+            judged_moment() + Duration::seconds(20),
+        );
         assert!(
             matches!(
                 task.check_availability_at(judged_moment()),
@@ -2143,6 +2157,7 @@ mod tests {
             5,
             TaskRetry::WhileBudgetLasts,
             judged_moment() - Duration::seconds(10),
+            judged_moment() + Duration::seconds(20),
         );
 
         assert_eq!(
@@ -2158,6 +2173,7 @@ mod tests {
             5,
             TaskRetry::WhileBudgetLasts,
             judged_moment() - Duration::seconds(10),
+            judged_moment() + Duration::seconds(20),
         );
 
         assert_eq!(task.condition(judged_moment()), TaskCondition::FailedForGood);
@@ -2172,6 +2188,7 @@ mod tests {
             5,
             TaskRetry::WhileBudgetLasts,
             judged_moment() - Duration::seconds(10),
+            judged_moment() + Duration::seconds(20),
         );
 
         assert_eq!(task.condition(judged_moment()), TaskCondition::FailedForGood);
@@ -2179,24 +2196,70 @@ mod tests {
 
     #[test]
     fn failed_task_whose_retry_is_never_is_failed_for_good() {
-        let task = refused_task(1, 5, TaskRetry::Never, judged_moment() - Duration::seconds(10));
+        let task = refused_task(
+            1,
+            5,
+            TaskRetry::Never,
+            judged_moment() - Duration::seconds(10),
+            judged_moment() + Duration::seconds(20),
+        );
 
         assert_eq!(task.condition(judged_moment()), TaskCondition::FailedForGood);
+    }
+
+    /// A refusal with retries to spare that is judged just before its lifetime deadline is still
+    /// coming back.
+    #[test]
+    fn failed_task_with_attempts_left_just_before_its_lifetime_deadline_is_retry_pending() {
+        let lifetime_deadline = judged_moment();
+        let task = refused_task(
+            2,
+            5,
+            TaskRetry::WhileBudgetLasts,
+            lifetime_deadline - Duration::seconds(10),
+            lifetime_deadline,
+        );
+
+        assert_eq!(
+            task.condition(lifetime_deadline - Duration::milliseconds(1)),
+            TaskCondition::RetryPending { attempts_left: 3 }
+        );
+    }
+
+    /// The lifetime deadline still belongs to a refused task at the instant it names, as it does to
+    /// a started one: the task may be started again then.
+    #[test]
+    fn failed_task_with_attempts_left_at_exactly_its_lifetime_deadline_is_retry_pending() {
+        let lifetime_deadline = judged_moment();
+        let task = refused_task(
+            2,
+            5,
+            TaskRetry::WhileBudgetLasts,
+            lifetime_deadline - Duration::seconds(10),
+            lifetime_deadline,
+        );
+
+        assert_eq!(
+            task.condition(lifetime_deadline),
+            TaskCondition::RetryPending { attempts_left: 3 }
+        );
     }
 
     /// A refusal with retries to spare is ended by the lifetime alone, so the lifetime is the
     /// reason reported.
     #[test]
-    fn failed_task_with_attempts_left_past_its_lifetime_is_past_lifetime() {
+    fn failed_task_with_attempts_left_just_past_its_lifetime_deadline_is_past_lifetime() {
+        let lifetime_deadline = judged_moment();
         let task = refused_task(
             2,
             5,
             TaskRetry::WhileBudgetLasts,
-            judged_moment() - Duration::seconds(10),
+            lifetime_deadline - Duration::seconds(10),
+            lifetime_deadline,
         );
 
         assert_eq!(
-            task.condition(judged_moment() + Duration::seconds(21)),
+            task.condition(lifetime_deadline + Duration::milliseconds(1)),
             TaskCondition::PastLifetime
         );
     }
@@ -2207,7 +2270,13 @@ mod tests {
     #[test]
     fn a_final_refusal_stays_failed_for_good_past_the_lifetime() {
         for (attempt, retry) in [(5, TaskRetry::WhileBudgetLasts), (1, TaskRetry::Never)] {
-            let task = refused_task(attempt, 5, retry, judged_moment() - Duration::seconds(10));
+            let task = refused_task(
+                attempt,
+                5,
+                retry,
+                judged_moment() - Duration::seconds(10),
+                judged_moment() + Duration::seconds(20),
+            );
             let moment = judged_moment() + Duration::seconds(21);
             assert!(
                 task.is_lifetime_expired_at(moment),
