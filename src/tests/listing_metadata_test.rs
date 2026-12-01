@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use chrono::{SubsecRound, Utc};
+use chrono::SubsecRound;
 use tokio_util::sync::CancellationToken;
 
 use super::common::persist_completed_iterations;
@@ -37,10 +37,10 @@ fn build_job_definition(job_code: &JobCode) -> Result<JobDefinition, Box<dyn std
 /// A listing names, for every state object, when it was last written and how long it is, so a
 /// caller that only lists learns both without reading the object.
 ///
-/// The expectation comes from the probe: the length of the bytes it reads from the store and the
-/// window the write happened in. The window starts at the whole second the case began in, because
-/// S3 and Azure answer a listing in whole seconds and would otherwise sit before the instant the
-/// write was made.
+/// The expectation comes from the probe: the length of the bytes it reads from the store, and the
+/// last-modified time the object's own metadata names. Both instants are the store's clock, never
+/// the host's, which runs apart from it. They are compared at whole seconds, the finest that S3's
+/// `HEAD` - an HTTP date - and Azure's properties name; a listing may name a finer one.
 async fn run_listed_state_objects_carry_last_modified_and_size(
     harness: &dyn ProviderHarness,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -52,9 +52,7 @@ async fn run_listed_state_objects_carry_last_modified_and_size(
     let storage = harness.build_storage(&request).await?;
     let backend = harness.build_backend(&request).await?;
 
-    let window_start = Utc::now().trunc_subsecs(0);
     persist_completed_iterations(storage.as_ref(), &job_code, [0]).await?;
-    let window_end = Utc::now();
 
     let keys = harness.read_state_keys(&job_prefix).await?;
     assert_eq!(
@@ -70,6 +68,7 @@ async fn run_listed_state_objects_carry_last_modified_and_size(
         "{}: the object read is not empty",
         harness.provider_name()
     );
+    let stored_last_modified = harness.read_state_object_last_modified(&keys[0]).await?;
 
     let listed_page = backend
         .list_objects(
@@ -90,9 +89,10 @@ async fn run_listed_state_objects_carry_last_modified_and_size(
     let last_modified = listed
         .last_modified
         .ok_or_else(|| format!("{}: the listing named no last-modified time", harness.provider_name()))?;
-    assert!(
-        window_start <= last_modified && last_modified <= window_end,
-        "{}: {last_modified} is outside {window_start}..{window_end}",
+    assert_eq!(
+        last_modified.trunc_subsecs(0),
+        stored_last_modified.trunc_subsecs(0),
+        "{}: the listing names the instant the object's own metadata names",
         harness.provider_name()
     );
 

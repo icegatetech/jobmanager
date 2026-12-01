@@ -7,6 +7,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use crate::execution::builder::JobsManagerBuilder;
 use crate::infra::metrics::MetricsSink;
@@ -115,6 +116,12 @@ pub trait ProviderHarness: Send + Sync {
     /// the backend under test.
     async fn read_state_object(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
 
+    /// When the store says the object under `key` was last written, as the object's own metadata
+    /// names it - read by a client of the test itself, by the store's clock. S3 answers it as an
+    /// HTTP date and Azure in whole seconds, so on those two nothing finer than the second is
+    /// named.
+    async fn read_state_object_last_modified(&self, key: &str) -> Result<DateTime<Utc>, Box<dyn std::error::Error>>;
+
     /// The reader of the stored state over the container `request` names, built the way the public
     /// constructor of this provider builds one, with every request it makes reported to the
     /// request's metrics.
@@ -143,6 +150,7 @@ mod s3 {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
 
     use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
     use crate::execution::builder::JobsManagerBuilder;
@@ -285,6 +293,27 @@ mod s3 {
             Ok(object.body.collect().await?.into_bytes().to_vec())
         }
 
+        async fn read_state_object_last_modified(
+            &self,
+            key: &str,
+        ) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
+            let head = self
+                .probe
+                .head_object()
+                .bucket(PERIMETER_CONTAINER_NAME)
+                .key(key)
+                .send()
+                .await?;
+            let last_modified = head
+                .last_modified()
+                .ok_or_else(|| format!("the store named no last-modified time for {key}"))?;
+
+            Ok(
+                DateTime::from_timestamp(last_modified.secs(), last_modified.subsec_nanos())
+                    .ok_or_else(|| format!("the last-modified time of {key} is out of range"))?,
+            )
+        }
+
         async fn build_reader(
             &self,
             request: &ProviderStorageRequest,
@@ -337,7 +366,9 @@ mod azure {
 
     use async_trait::async_trait;
     use azure_core::http::RequestContent;
-    use azure_storage_blob::{BlobContainerClient, models::BlobContainerClientListBlobsOptions};
+    use azure_storage_blob::BlobContainerClient;
+    use azure_storage_blob::models::{BlobClientGetPropertiesResultHeaders, BlobContainerClientListBlobsOptions};
+    use chrono::{DateTime, Utc};
     use futures_util::TryStreamExt;
 
     use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
@@ -462,6 +493,21 @@ mod azure {
             Ok(downloaded.body.collect().await?.to_vec())
         }
 
+        async fn read_state_object_last_modified(
+            &self,
+            key: &str,
+        ) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
+            let properties = self.probe.blob_client(key).get_properties(None).await?;
+            let last_modified = properties
+                .last_modified()?
+                .ok_or_else(|| format!("the store named no last-modified time for {key}"))?;
+
+            Ok(
+                DateTime::from_timestamp(last_modified.unix_timestamp(), last_modified.nanosecond())
+                    .ok_or_else(|| format!("the last-modified time of {key} is out of range"))?,
+            )
+        }
+
         async fn build_reader(
             &self,
             request: &ProviderStorageRequest,
@@ -498,6 +544,7 @@ mod gcs {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
     use serde::Deserialize;
 
     use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
@@ -566,6 +613,13 @@ mod gcs {
     #[derive(Deserialize)]
     struct ProbeListedObject {
         name: String,
+    }
+
+    /// The metadata of one object as the probe reads it, declared here for the reason
+    /// [`ProbeListedObject`] is.
+    #[derive(Deserialize)]
+    struct ProbeObjectMetadata {
+        updated: DateTime<Utc>,
     }
 
     #[derive(Deserialize)]
@@ -667,6 +721,20 @@ mod gcs {
             );
 
             Ok(self.probe.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+        }
+
+        async fn read_state_object_last_modified(
+            &self,
+            key: &str,
+        ) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
+            let url = format!(
+                "{}/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o/{}",
+                self.container.endpoint(),
+                key.replace('/', "%2F")
+            );
+            let metadata: ProbeObjectMetadata = self.probe.get(url).send().await?.error_for_status()?.json().await?;
+
+            Ok(metadata.updated)
         }
 
         async fn build_reader(
