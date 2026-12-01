@@ -53,7 +53,7 @@ default = ["storage-s3"]
 metrics-otel = ["dep:opentelemetry"]
 # Off by default for the same reason: only a consumer exporting its spans through OpenTelemetry has
 # a trace id for a task to record.
-trace-otel = ["dep:opentelemetry", "dep:tracing-opentelemetry"]
+trace-otel = ["dep:opentelemetry", "opentelemetry/trace", "dep:tracing-opentelemetry"]
 storage-s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-types"]
 storage-azure = ["dep:azure_core", "dep:azure_storage_blob"]
 storage-gcs = ["dep:google-cloud-auth", "dep:reqwest", "dep:http"]
@@ -205,7 +205,9 @@ ciborium = "0.2"
 
 # Metrics and traces. The SDK is deliberately absent: the crate records into a `Meter` the caller
 # owns and reads the trace of a span the caller's layer gave it, and never builds a provider itself.
-opentelemetry = { version = "0.32.0", features = ["metrics", "trace"], optional = true }
+# Default features are off and `trace` is turned on by the `trace-otel` feature alone, so a consumer
+# selecting `metrics-otel` compiles the metrics API and nothing else of the crate.
+opentelemetry = { version = "0.32.0", default-features = false, features = ["metrics"], optional = true }
 # Reads the OpenTelemetry trace of a `tracing` span. 0.33 is the line built on `opentelemetry` 0.32,
 # the one above. Default features are off: they bridge `log` records and metrics, and this crate
 # reads only a span's context.
