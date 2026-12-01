@@ -597,6 +597,8 @@ impl Worker {
         // boundary for a worker to work out.
         let deadline_at = job.find_task(&task_id)?.deadline_at();
 
+        let job_code = job.code().clone();
+        let iter_num = job.iter_num();
         // The handle the executor is given owns the job, so it can be moved into an async closure.
         // Ownership comes back below, once the handle is closed and dropped.
         let shared_state = Arc::new(RwLock::new(JobHandleState::new(job)));
@@ -611,6 +613,8 @@ impl Worker {
             let ctx = TaskContext::new(
                 task,
                 Arc::clone(&job_handle) as Arc<dyn JobHandle>,
+                job_code,
+                iter_num,
                 executor_cancel_token,
             );
             Self::run_executor_until_deadline(executor.execute(ctx), deadline_at, &deadline_cancel_token).await

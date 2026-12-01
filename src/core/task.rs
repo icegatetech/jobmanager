@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::core::baggage::Baggage;
+use crate::core::baggage::{Baggage, BaggageError};
 use crate::core::error::JobError;
 use crate::core::job::{JobDefinitionId, TaskLimits};
 
@@ -1152,6 +1152,15 @@ impl Task {
     /// Records `start_baggage` as what the execution the latest start began holds so far.
     pub(crate) fn record_start_baggage(&mut self, start_baggage: Baggage) {
         self.execution_baggage = start_baggage;
+    }
+
+    /// Sets `key` to `value` in the baggage of the execution the latest start began.
+    ///
+    /// # Errors
+    ///
+    /// The [`BaggageError`] of the limit the entry passes; the baggage is then left as it was.
+    pub(crate) fn set_execution_baggage(&mut self, key: &str, value: &str) -> Result<(), BaggageError> {
+        self.execution_baggage.insert(key, value)
     }
 
     /// Stores `output` as the task's result.

@@ -215,15 +215,22 @@ async fn run_reader_reads_a_completed_run_with_its_tasks(
     Ok(())
 }
 
-/// A task's definition baggage is stored with it and read back by the reader, under every codec.
+/// A task's definition baggage and what its executor added are stored with it, and the reader
+/// reads them back as one map under every codec, a key both hold reading as the execution's value.
 async fn run_reader_returns_definition_baggage_merged_under_execution_baggage(
     harness: &dyn ProviderHarness,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let job_code = JobCode::new("baggage_job");
-    let executor = task_fn(|_ctx| async { Ok(TaskOutcome::Completed(TASK_OUTPUT.to_vec())) });
+    let executor = task_fn(|ctx| async move {
+        ctx.set_baggage("k", "execution")?;
+        Ok(TaskOutcome::Completed(TASK_OUTPUT.to_vec()))
+    });
     let mut definition_baggage = Baggage::new();
     definition_baggage.insert("k", "definition")?;
     definition_baggage.insert("only", "d")?;
+    let mut expected_baggage = Baggage::new();
+    expected_baggage.insert("k", "execution")?;
+    expected_baggage.insert("only", "d")?;
     for codec in CODECS {
         let state_prefix = build_state_prefix("baggage", codec);
         let job_def = build_job_definition(
@@ -248,7 +255,7 @@ async fn run_reader_returns_definition_baggage_merged_under_execution_baggage(
         };
         assert_eq!(
             task.baggage(),
-            definition_baggage,
+            expected_baggage,
             "{} {codec:?}",
             harness.provider_name()
         );

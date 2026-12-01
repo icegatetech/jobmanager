@@ -3,6 +3,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::core::error::Error;
+use crate::core::job::JobCode;
 use crate::core::task::{ImmutableTask, TaskCode};
 use crate::execution::job_handle::JobHandle;
 
@@ -14,20 +16,37 @@ use crate::execution::job_handle::JobHandle;
 pub struct TaskContext {
     task: Arc<dyn ImmutableTask>,
     job: Arc<dyn JobHandle>,
+    job_code: JobCode,
+    iter_num: u64,
     cancel_token: CancellationToken,
 }
 
 impl TaskContext {
+    /// `job_code` and `iter_num` name the iteration of the job `job` is a handle to.
     pub(crate) const fn new(
         task: Arc<dyn ImmutableTask>,
         job: Arc<dyn JobHandle>,
+        job_code: JobCode,
+        iter_num: u64,
         cancel_token: CancellationToken,
     ) -> Self {
         Self {
             task,
             job,
+            job_code,
+            iter_num,
             cancel_token,
         }
+    }
+
+    /// Code of the job the task runs in.
+    pub const fn job_code(&self) -> &JobCode {
+        &self.job_code
+    }
+
+    /// Number of the job's iteration the task runs in, the one the stored state names it by.
+    pub const fn iter_num(&self) -> u64 {
+        self.iter_num
     }
 
     /// Identifier of the task being executed.
@@ -70,6 +89,16 @@ impl TaskContext {
     /// rescheduling the next iteration.
     pub fn job(&self) -> &dyn JobHandle {
         self.job.as_ref()
+    }
+
+    /// Adds `key` = `value` to this execution's baggage; saved with the write that ends the
+    /// execution. Calls [`JobHandle::set_baggage`] on [`Self::job`], whose contract this is.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`JobHandle::set_baggage`].
+    pub fn set_baggage(&self, key: &str, value: &str) -> Result<(), Error> {
+        self.job.set_baggage(key, value)
     }
 
     /// Read-only view of the task being executed, for the fields not surfaced directly here.

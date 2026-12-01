@@ -156,13 +156,20 @@ mod tests {
         .unwrap();
         let job = Job::new(&job_def, HashMap::new(), Uuid::from_u128(1)).unwrap();
         let task = job.get_tasks_by_code(&TaskCode::new("task")).remove(0);
+        let iter_num = job.iter_num();
         let job_handle = Arc::new(JobHandleImpl::new(
             Arc::new(RwLock::new(JobHandleState::new(job))),
             Uuid::from_u128(2),
             *task.id(),
         ));
 
-        TaskContext::new(task, job_handle as Arc<dyn JobHandle>, CancellationToken::new())
+        TaskContext::new(
+            task,
+            job_handle as Arc<dyn JobHandle>,
+            JobCode::new("job"),
+            iter_num,
+            CancellationToken::new(),
+        )
     }
 
     /// A struct executor is registered as a trait object without a wrapper, and the trait object

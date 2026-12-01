@@ -156,6 +156,25 @@ A call that meets no failure costs the listing pages or the one read its documen
 the numbers it is held to are in the register `make quota` prints, among the scenarios a pool
 repeats.
 
+## Baggage
+
+A task carries a baggage: text key-value entries the crate stores with the task and hands back
+through `TaskRun::baggage`, but never reads. Three moments write it:
+
+- **Definition** — `TaskDefinition::with_baggage`. Stored with the task from its creation, and kept
+  for the task's whole life.
+- **Start** — a hook set with `JobsManagerBuilder::start_baggage`, asked at every start of a task.
+  What it returns is saved with the write that marks the task started, so it survives a worker that
+  dies mid-execution.
+- **Execution** — `TaskContext::set_baggage`, called by the executor. Saved with the write that ends
+  the execution, whatever the task ends as; an execution that ends with no write, like one cut short
+  by a shutdown, saves nothing.
+
+Start and execution entries belong to one execution: the next start of the task drops them.
+`TaskRun::baggage` lays them over the definition's entries, so a key both hold reads as the
+execution's value. An entry past one of the `MAX_BAGGAGE_*` limits is refused with an error, never
+dropped silently.
+
 ## Features
 
 | Feature         | Default | What it brings                                                                                                                                                                       |

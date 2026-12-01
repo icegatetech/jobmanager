@@ -94,8 +94,27 @@ pub(crate) enum JobError {
     #[error("job '{job_code}' iteration is already settled")]
     IterationAlreadySettled { job_code: JobCode },
 
+    #[error(transparent)]
+    Baggage(#[from] BaggageError),
+
     #[error("{0}")]
     Other(String),
+}
+
+/// How a refusal of the domain reaches the executor whose call on its job handle it answers: an
+/// entry past a baggage limit keeps the limit it passes, and every other refusal is its message.
+impl From<JobError> for Error {
+    fn from(err: JobError) -> Self {
+        match err {
+            JobError::Baggage(baggage_error) => Self::Baggage(baggage_error),
+            JobError::TaskNotFound
+            | JobError::TaskWorkerMismatch
+            | JobError::InvalidStatusTransition { .. }
+            | JobError::IterationDeadlock { .. }
+            | JobError::IterationAlreadySettled { .. }
+            | JobError::Other(_) => Self::Other(err.to_string()),
+        }
+    }
 }
 
 impl From<JobError> for InternalError {
