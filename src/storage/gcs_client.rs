@@ -12,6 +12,7 @@
 //! neither repeats a request nor splits a transfer on its own, so one call here is one request - the
 //! invariant on what a call of `Storage` may cost in `AGENTS.md`.
 
+use chrono::{DateTime, Utc};
 use google_cloud_auth::credentials::{CacheableResource, Credentials};
 use reqwest::{Client, RequestBuilder, Url, redirect};
 use serde::Deserialize;
@@ -28,14 +29,38 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// One object as the JSON API describes it.
 ///
-/// Only the two fields this crate uses are declared. A client that declared more broke on this very
+/// Only the fields this crate uses are declared. A client that declared more broke on this very
 /// API: `selfLink` is documented and absent from what the emulator answers, and a field the answer
-/// does not carry fails the whole parse.
+/// does not carry fails the whole parse - which is why the two a listing reports for information,
+/// `updated` and `size`, are optional.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StateObjectMeta {
     pub name: String,
     pub generation: String,
+    /// RFC 3339 instant of the last write.
+    #[serde(default, deserialize_with = "StateObjectMeta::deserialize_informational_field")]
+    pub updated: Option<DateTime<Utc>>,
+    /// Length in bytes, which the API spells as a decimal string.
+    #[serde(default, deserialize_with = "StateObjectMeta::deserialize_informational_field")]
+    pub size: Option<u64>,
+}
+
+impl StateObjectMeta {
+    /// Reads a field the JSON API spells as a string - `updated` and `size` - as `None` when it is
+    /// absent, is not a string, or does not parse. The page they arrive on also feeds the worker's
+    /// poll and cleanup, which read neither of them, so a value nobody can trust is dropped rather
+    /// than failing the page.
+    fn deserialize_informational_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: std::str::FromStr,
+    {
+        Ok(Option::<serde_json::Value>::deserialize(deserializer)?
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse().ok()))
+    }
 }
 
 /// One page of a listing as the JSON API answers it.
@@ -135,17 +160,18 @@ impl GcsHttpClient {
             .await
     }
 
-    /// Reads the bytes of `key`, but only while its stored generation is `if_generation_match`.
+    /// Reads the bytes of `key`, but only while its stored generation is `if_generation_match` -
+    /// whatever generation it stands at for `None`.
     pub(crate) async fn get_object(
         &self,
         key: &str,
-        if_generation_match: &str,
+        if_generation_match: Option<&str>,
     ) -> Result<JsonApiResponse, GcsRequestError> {
-        let url = format!(
-            "{}?alt=media&ifGenerationMatch={}",
-            self.build_object_url(key),
-            encode_uri_component(if_generation_match)
-        );
+        let mut url = format!("{}?alt=media", self.build_object_url(key));
+        if let Some(generation) = if_generation_match {
+            url.push_str("&ifGenerationMatch=");
+            url.push_str(&encode_uri_component(generation));
+        }
 
         self.send_request(self.http.get(url)).await
     }
@@ -376,16 +402,42 @@ mod tests {
         assert!(page.next_page_token.is_none());
     }
 
-    /// The two fields this crate reads, out of an answer carrying the ones it does not.
+    /// The fields this crate reads, out of an answer carrying the ones it does not.
     #[test]
     fn an_object_parses_out_of_an_answer_carrying_fields_this_crate_ignores() {
         let meta: StateObjectMeta = serde_json::from_slice(
             br#"{"kind":"storage#object","name":"jobs/job/state-1.json","generation":"1789314575620",
-                 "metageneration":"1","size":"7","etag":"CIS="}"#,
+                 "metageneration":"1","size":"7","updated":"2026-12-01T10:20:30.123Z","etag":"CIS="}"#,
         )
         .expect("an answer of the JSON API must parse");
 
         assert_eq!(meta.name, "jobs/job/state-1.json");
         assert_eq!(meta.generation, "1789314575620");
+        assert_eq!(meta.size, Some(7));
+        assert_eq!(
+            meta.updated,
+            DateTime::from_timestamp(1_796_120_430, 123_000_000),
+            "2026-12-01T10:20:30.123Z"
+        );
+    }
+
+    /// The listing page feeds the worker's poll and cleanup too, which read neither field, so a
+    /// value of either that does not parse - wrong digits, a wrong type, an instant nobody can
+    /// read - drops that field alone rather than failing the page.
+    #[test]
+    fn a_listed_object_whose_size_or_updated_does_not_parse_lists_without_them() {
+        let page: ListedObjectsPage = serde_json::from_slice(
+            br#"{"items":[
+                {"name":"jobs/job/state-1.json","generation":"1","size":"seven","updated":"yesterday"},
+                {"name":"jobs/job/state-2.json","generation":"2","size":-7,"updated":17}
+            ]}"#,
+        )
+        .expect("a page whose informational fields do not parse must still parse");
+
+        assert_eq!(page.items.len(), 2);
+        for item in &page.items {
+            assert_eq!((item.size, item.updated), (None, None), "{}", item.name);
+        }
+        assert_eq!(page.items[1].generation, "2");
     }
 }

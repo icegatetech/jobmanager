@@ -22,6 +22,7 @@ pub mod s3_container;
 pub mod scripted_endpoint;
 pub mod silent_endpoint;
 pub mod storage_wrapper;
+pub mod stored_run;
 pub mod waiting;
 
 /// The iteration and version `job` stands at - what a conditional read asks the store about.

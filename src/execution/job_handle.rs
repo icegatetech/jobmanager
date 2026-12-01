@@ -119,6 +119,22 @@ pub trait JobHandle: Send + Sync {
     /// Returns an error if the handle is no longer valid.
     fn set_next_start_at(&self, next_start_at: DateTime<Utc>) -> Result<(), Error>;
 
+    /// Sets `key` to `value` in the baggage of this execution's own task, replacing an earlier
+    /// entry of `key` - one the pool's start hook began the execution with included.
+    ///
+    /// The entry is saved with the write that ends the execution, whatever the task ends as:
+    /// completed, failed, skipped, or resolved through this handle before
+    /// [`TaskOutcome::Deferred`](crate::TaskOutcome::Deferred). An execution whose result is not
+    /// saved saves none of its entries either - one cancelled by a shutdown or released by its
+    /// deadline, or one whose task another worker took over. The next start of the task begins its
+    /// baggage anew, so a retry holds none of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Baggage`] if the entry passes a limit of [`Baggage`](crate::Baggage),
+    /// leaving the baggage as it was, or an error if the handle is no longer valid.
+    fn set_baggage(&self, key: &str, value: &str) -> Result<(), Error>;
+
     /// Returns the current state of the task with the given id.
     ///
     /// # Errors
@@ -197,14 +213,14 @@ impl JobHandleImpl {
     fn write_job<T>(&self, writer: impl FnOnce(&mut Job) -> Result<T, JobError>) -> Result<T, Error> {
         let mut state = self.state.write();
         Self::check_open(&state)?;
-        writer(&mut state.job).map_err(|e| Error::Other(e.to_string()))
+        writer(&mut state.job).map_err(Error::from)
     }
 
     /// Reads the job, and only while the handle is open.
     fn read_job<T>(&self, reader: impl FnOnce(&Job) -> Result<T, JobError>) -> Result<T, Error> {
         let state = self.state.read();
         Self::check_open(&state)?;
-        reader(&state.job).map_err(|e| Error::Other(e.to_string()))
+        reader(&state.job).map_err(Error::from)
     }
 
     /// Refuses the call when the handle was closed. Callers hold the lock, which is what makes the
@@ -249,6 +265,10 @@ impl JobHandle for JobHandleImpl {
             job.set_next_start_at(next_start_at);
             Ok(())
         })
+    }
+
+    fn set_baggage(&self, key: &str, value: &str) -> Result<(), Error> {
+        self.write_job(|job| job.set_task_execution_baggage(&self.task_id, key, value))
     }
 
     fn get_task(&self, task_id: &Uuid) -> Result<Arc<dyn ImmutableTask>, Error> {
@@ -371,6 +391,7 @@ mod tests {
             handle.fail_task(&task_id, "late", TaskRetry::WhileBudgetLasts).err(),
             handle.skip_task_branch("late").err(),
             handle.set_next_start_at(Utc::now()).err(),
+            handle.set_baggage("late", "1").err(),
             handle.get_task(&task_id).err(),
             handle.get_tasks_by_code(&TaskCode::new("task")).err(),
             handle

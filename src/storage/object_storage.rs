@@ -26,7 +26,7 @@ use crate::storage::{JobDefinitionRegistry, JobMeta, Storage, StorageError, Stor
 pub(crate) struct ObjectStorage<B: Backend> {
     store: B,
     state_object_keys: JobPaths,
-    codec: Arc<dyn JobStateCodec>,
+    codec: &'static dyn JobStateCodec,
     registry: Arc<dyn JobDefinitionRegistry>,
     retrier: Retrier,
 }
@@ -39,7 +39,7 @@ impl<B: Backend> ObjectStorage<B> {
     pub(crate) const fn new(
         store: B,
         state_object_keys: JobPaths,
-        codec: Arc<dyn JobStateCodec>,
+        codec: &'static dyn JobStateCodec,
         registry: Arc<dyn JobDefinitionRegistry>,
         retrier: Retrier,
     ) -> Self {
@@ -135,7 +135,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
             .state_object_keys
             .build_job_iteration_path(&job_meta.code, job_meta.iter_num);
 
-        let state_bytes = self.store.get_object(&key, &job_meta.version, cancel_token).await?;
+        let state_bytes = self.store.get_object(&key, Some(&job_meta.version), cancel_token).await?;
 
         self.deserialize_job(&state_bytes, job_meta.version.as_str())
     }
@@ -441,7 +441,7 @@ mod tests {
         async fn get_object(
             &self,
             _key: &str,
-            _expected_version: &str,
+            _expected_version: Option<&str>,
             _cancel_token: &CancellationToken,
         ) -> StorageResult<Vec<u8>> {
             Err(StorageError::NotFound("the listed iteration is not stored".to_string()))
@@ -478,6 +478,8 @@ mod tests {
                     .map(|(key, version)| ListedObject {
                         key: key.clone(),
                         version: version.clone(),
+                        last_modified: None,
+                        size: None,
                     })
                     .collect(),
                 next_cursor: None,
@@ -512,8 +514,8 @@ mod tests {
         listing_refusals: usize,
         listing_start_bound: ListingStartBound,
     ) -> ObjectStorage<ListingBackend> {
-        let codec = JobStateCodecKind::Json.build();
-        let state_object_keys = JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec.as_ref());
+        let codec = JobStateCodecKind::Json.codec();
+        let state_object_keys = JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec);
 
         ObjectStorage::new(
             ListingBackend {

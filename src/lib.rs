@@ -18,6 +18,9 @@
 //! `storage-gcs` carry the Azure Blob Storage and Google Cloud Storage backends behind
 //! `JobsManagerBuilder::azure` and `JobsManagerBuilder::gcs`. The README lists them.
 //!
+//! [`JobStateReader`] reads the stored state back without running a pool - the jobs, their
+//! iterations, and one iteration with the verdict on each of its tasks - and never writes it.
+//!
 //! # Example
 //!
 //! [`examples/`] holds a worked version of every shape the crate is used in, including one per
@@ -136,10 +139,11 @@ mod storage;
 // Types of other crates that the public API hands out or takes in. They are re-exported so a
 // consumer has one right path to each of them; the version of any of these is part of this crate's
 // contract, so raising one is a breaking change of this crate.
-pub use chrono::{DateTime, Utc};
+pub use chrono::{DateTime, TimeDelta, Utc};
 #[cfg(feature = "metrics-otel")]
 pub use opentelemetry::metrics::Meter;
 pub use tokio_util::sync::CancellationToken;
+pub use tracing::Span;
 pub use uuid::Uuid;
 
 // These re-exports form the crate's public API. Code inside the crate imports by the owner
@@ -149,17 +153,21 @@ pub use uuid::Uuid;
 // through `JobsManagerBuilder`'s internals - the registry, the job definition, the assembled
 // backends, the config structs the builder fills in - stays crate-internal, because the builder
 // took over their construction and `Storage` itself is not public (see `storage/mod.rs`).
+pub use crate::core::baggage::{
+    Baggage, BaggageError, MAX_BAGGAGE_BYTES, MAX_BAGGAGE_KEY_BYTES, MAX_BAGGAGE_VALUE_BYTES,
+};
 pub use crate::core::error::{Error, Result, TaskError};
-pub use crate::core::job::{DEFAULT_ITERATION_RETENTION, IterationVerdict, JobCode, TaskLimits};
+pub use crate::core::job::{DEFAULT_ITERATION_RETENTION, IterationVerdict, JobCode, JobStatus, TaskLimits};
 pub use crate::core::task::{
     DEFAULT_LIFETIME_MULTIPLIER, DEFAULT_MAX_ATTEMPTS, DependencyTolerance, FAILED_TASK_RETRY_PAUSE, ImmutableTask,
-    TaskCode, TaskDefinition, TaskRef, TaskResolution, TaskRetry,
+    SkipCause, TaskCode, TaskCondition, TaskDefinition, TaskRef, TaskResolution, TaskRetry, TaskStatus,
 };
 pub use crate::execution::builder::{JobBuilder, JobsManagerBuilder};
 pub use crate::execution::executor::{TaskExecutor, TaskOutcome, TaskResult, task_fn};
 pub use crate::execution::job_cleaner::JobCleanerConfig;
 pub use crate::execution::job_handle::JobHandle;
 pub use crate::execution::jobs_manager::{JobsManager, JobsManagerHandle};
+pub use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 pub use crate::execution::task_context::TaskContext;
 pub use crate::infra::metrics::{MetricsSink, NoopMetrics};
 #[cfg(feature = "metrics-otel")]
@@ -169,6 +177,7 @@ pub use crate::infra::retrier::RetrierConfig;
 pub use crate::storage::azure::AzureConfig;
 #[cfg(feature = "storage-gcs")]
 pub use crate::storage::gcs::GcsConfig;
+pub use crate::storage::reader::{IterationListing, JobListing, JobRun, JobStateReader, TaskRun};
 #[cfg(feature = "storage-s3")]
 pub use crate::storage::s3::S3Config;
 pub use crate::storage::state_codec::JobStateCodecKind;

@@ -14,6 +14,7 @@ use crate::execution::builder::JobsManagerBuilder;
 use crate::execution::job_cleaner::JobIterationStarted;
 use crate::execution::job_cleaner::{JobCleaner, JobCleanerConfig};
 use crate::execution::scheduler::{PollScheduler, PollSchedulerConfig};
+use crate::execution::start_baggage::TaskStartBaggage;
 use crate::execution::worker::{FinishedIterationSink, Worker, WorkerContext};
 use crate::execution::worker_pool::WorkerPool;
 use crate::infra::metrics::MetricsSink;
@@ -34,6 +35,8 @@ pub struct JobsManagerConfig {
     pub retrier_config: RetrierConfig,
     /// Old-iteration cleanup behavior.
     pub cleaner_config: JobCleanerConfig,
+    /// Hook every task start asks for the baggage it saves; `None` saves none.
+    pub start_baggage: Option<Arc<dyn TaskStartBaggage>>,
 }
 
 impl Default for JobsManagerConfig {
@@ -43,6 +46,7 @@ impl Default for JobsManagerConfig {
             scheduler_config: PollSchedulerConfig::default(),
             retrier_config: RetrierConfig::default(),
             cleaner_config: JobCleanerConfig::default(),
+            start_baggage: None,
         }
     }
 }
@@ -302,6 +306,7 @@ impl JobsManager {
             metrics: self.metrics.clone(),
             iteration_notifier: cleanup_notifier,
             finished_iterations: Arc::clone(&finished_iterations) as Arc<dyn FinishedIterationSink>,
+            start_baggage: self.config.start_baggage.clone(),
         };
 
         let workers = (0..self.config.worker_count)
