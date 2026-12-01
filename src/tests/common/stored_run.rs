@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::manager_env::ManagerEnv;
 use super::provider_harness::{ProviderHarness, ProviderStorageRequest};
+use super::storage_wrapper::{ContendedSave, ContendingStorage};
 use super::{UnusedJobRegistry, build_poll_schedule_config};
 use crate::core::baggage::Baggage;
 use crate::core::error::Error;
@@ -20,9 +21,9 @@ use crate::execution::executor::TaskExecutor;
 use crate::execution::jobs_manager::JobsManagerConfig;
 use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
-use crate::storage::JobDefinitionRegistry;
 use crate::storage::reader::{JobRun, JobStateReader};
 use crate::storage::state_codec::JobStateCodecKind;
+use crate::storage::{JobDefinitionRegistry, Storage};
 
 /// Both codecs a state object can be written with.
 pub const CODECS: [JobStateCodecKind; 2] = [JobStateCodecKind::Json, JobStateCodecKind::Cbor];
@@ -103,6 +104,31 @@ pub async fn start_pool_with_start_baggage(
     .await
 }
 
+/// [`start_pool`] whose save carrying what `contended_save` names loses its race to a rival write
+/// once, so that save reaches the store through the merge a conflict ends in. The double is
+/// returned for the case to prove the race was run.
+pub async fn start_contended_pool(
+    harness: &dyn ProviderHarness,
+    state_prefix: &str,
+    codec: JobStateCodecKind,
+    job_def: JobDefinition,
+    contended_save: ContendedSave,
+) -> Result<(ManagerEnv, Arc<ContendingStorage>), Box<dyn std::error::Error>> {
+    let job_registry = Arc::new(JobRegistry::new(vec![job_def.clone()])?);
+    let contending = Arc::new(
+        ContendingStorage::new(build_pool_storage(harness, state_prefix, codec, &job_registry).await?)
+            .with_contended_save(contended_save),
+    );
+    let manager_env = start_pool_over(
+        Arc::clone(&contending) as Arc<dyn Storage>,
+        job_registry,
+        job_def,
+        Arc::new(NoopMetrics),
+        None,
+    )?;
+    Ok((manager_env, contending))
+}
+
 async fn start_pool_with(
     harness: &dyn ProviderHarness,
     state_prefix: &str,
@@ -112,15 +138,33 @@ async fn start_pool_with(
     start_baggage: Option<Arc<dyn TaskStartBaggage>>,
 ) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
     let job_registry = Arc::new(JobRegistry::new(vec![job_def.clone()])?);
-    let storage = harness
+    let storage = build_pool_storage(harness, state_prefix, codec, &job_registry).await?;
+    start_pool_over(storage, job_registry, job_def, metrics, start_baggage)
+}
+
+async fn build_pool_storage(
+    harness: &dyn ProviderHarness,
+    state_prefix: &str,
+    codec: JobStateCodecKind,
+    job_registry: &Arc<JobRegistry>,
+) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
+    harness
         .build_storage(&ProviderStorageRequest::new(
             state_prefix,
             codec,
-            Arc::clone(&job_registry) as Arc<dyn JobDefinitionRegistry>,
+            Arc::clone(job_registry) as Arc<dyn JobDefinitionRegistry>,
             Arc::new(NoopMetrics),
         ))
-        .await?;
+        .await
+}
 
+fn start_pool_over(
+    storage: Arc<dyn Storage>,
+    job_registry: Arc<JobRegistry>,
+    job_def: JobDefinition,
+    metrics: Arc<dyn MetricsSink>,
+    start_baggage: Option<Arc<dyn TaskStartBaggage>>,
+) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
     ManagerEnv::with_metrics(
         storage,
         JobsManagerConfig {

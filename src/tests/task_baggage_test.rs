@@ -1,5 +1,6 @@
-//! The baggage of a task's executions - what the pool's start hook began each one with and what its
-//! executor added - read back through the reader of the stored state, once per codec.
+//! The baggage of a task - what its definition carried, what the pool's start hook began each
+//! execution with and what its executor added - read back through the reader of the stored state,
+//! once per codec.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,17 +12,19 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::common::provider_harness::ProviderHarness;
+use super::common::storage_wrapper::ContendedSave;
 use super::common::stored_run::{
-    CODECS, StartNamingHook, build_job_definition, build_reader, build_state_prefix, read_newest_iteration, start_pool,
-    start_pool_with_start_baggage,
+    CODECS, StartNamingHook, build_job_definition, build_reader, build_state_prefix, read_newest_iteration,
+    start_contended_pool, start_pool, start_pool_with_start_baggage,
 };
 use super::common::waiting::wait_until;
 use crate::core::baggage::{Baggage, BaggageError};
 use crate::core::error::Error;
-use crate::core::job::{JobCode, JobDefinition};
+use crate::core::job::{JobCode, JobDefinition, JobDefinitionId, TaskLimits};
 use crate::core::task::{SkipCause, TaskCode, TaskDefinition, TaskRetry, TaskStatus};
 use crate::execution::executor::{TaskOutcome, TaskResult, task_fn};
 use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
+use crate::execution::task_context::TaskContext;
 use crate::infra::metrics::NoopMetrics;
 use crate::storage::reader::{IterationListing, TaskRun};
 use crate::storage::state_codec::JobStateCodecKind;
@@ -328,6 +331,9 @@ async fn run_the_only_task_to_its_end(
 #[derive(Debug, Clone, Copy)]
 enum ExecutionEnding {
     Completion,
+    /// The executor completes its own task through its handle, then returns
+    /// [`TaskOutcome::Deferred`].
+    DeferredCompletion,
     Failure,
     SkippedBranch,
     TerminalFailure,
@@ -337,14 +343,18 @@ impl ExecutionEnding {
     /// The entry the executor adds before it ends.
     const fn executor_entry(self) -> (&'static str, &'static str) {
         match self {
-            Self::Completion => ("snapshot", "7"),
+            Self::Completion | Self::DeferredCompletion => ("snapshot", "7"),
             Self::Failure | Self::SkippedBranch | Self::TerminalFailure => ("seen", "1"),
         }
     }
 
-    fn build_result(self) -> TaskResult {
+    fn end_execution(self, ctx: &TaskContext) -> TaskResult {
         match self {
             Self::Completion => Ok(TaskOutcome::Completed(Vec::new())),
+            Self::DeferredCompletion => {
+                ctx.job().complete_task(ctx.id(), Vec::new())?;
+                Ok(TaskOutcome::Deferred)
+            }
             Self::Failure => Err(Error::Other("refused on purpose".to_string()).into()),
             Self::SkippedBranch => Ok(TaskOutcome::SkippedBranch("branch is pointless".to_string())),
             Self::TerminalFailure => Ok(TaskOutcome::TerminallyFailed("refused for good".to_string())),
@@ -355,7 +365,7 @@ impl ExecutionEnding {
     /// a retry - which is what tells the two refusals apart.
     const fn task_resolution(self) -> (TaskStatus, TaskRetry) {
         match self {
-            Self::Completion => (TaskStatus::Completed, TaskRetry::WhileBudgetLasts),
+            Self::Completion | Self::DeferredCompletion => (TaskStatus::Completed, TaskRetry::WhileBudgetLasts),
             Self::Failure => (TaskStatus::Failed, TaskRetry::WhileBudgetLasts),
             Self::SkippedBranch => (
                 TaskStatus::Skipped(SkipCause::ExecutorDecision),
@@ -368,6 +378,7 @@ impl ExecutionEnding {
     const fn scenario(self) -> &'static str {
         match self {
             Self::Completion => "executor-baggage-completion",
+            Self::DeferredCompletion => "executor-baggage-deferred-completion",
             Self::Failure => "executor-baggage-failure",
             Self::SkippedBranch => "executor-baggage-skipped-branch",
             Self::TerminalFailure => "executor-baggage-terminal-failure",
@@ -388,7 +399,7 @@ async fn run_executor_baggage_is_saved_with_the_write_ending_its_execution(
     let (key, value) = ending.executor_entry();
     let executor = task_fn(move |ctx| async move {
         ctx.set_baggage(key, value)?;
-        ending.build_result()
+        ending.end_execution(&ctx)
     });
     for codec in CODECS {
         let state_prefix = build_state_prefix(ending.scenario(), codec);
@@ -712,6 +723,129 @@ async fn run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before
     Ok(())
 }
 
+/// An entry the executor sets under the key the start hook set replaces the hook's value: both
+/// belong to the one execution, and the executor's is set last.
+async fn run_an_executor_entry_replaces_the_start_entry_of_its_key(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("replacing_baggage_job");
+    let executor = task_fn(|ctx| async move {
+        ctx.set_baggage("started", "by the executor")?;
+        Ok(TaskOutcome::Completed(Vec::new()))
+    });
+    for codec in CODECS {
+        let state_prefix = build_state_prefix("replacing-baggage", codec);
+        let job_def = build_job_definition(
+            &job_code,
+            vec![TaskDefinition::new(TaskCode::new("replacing"), TASK_TIMEOUT)],
+            &executor,
+        )?;
+
+        let task = run_the_only_task_to_its_end(harness, &state_prefix, codec, job_def).await?;
+
+        assert_eq!(
+            task.baggage(),
+            build_entries(&[("started", "by the executor")]),
+            "{} {codec:?}",
+            harness.provider_name()
+        );
+    }
+
+    Ok(())
+}
+
+/// Code of the task the planner below adds while it runs.
+const ADDED_TASK_CODE: &str = "added";
+
+/// A task an executor adds while it runs carries the baggage of its definition, as an initial task
+/// does. The save carrying it is made twice per codec: once as it comes, and once losing its race to
+/// a rival write, so the added task reaches the store through the merge that keeps a task the
+/// execution created.
+async fn run_an_added_task_carries_its_definition_baggage(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("added_task_baggage_job");
+    let mut definition_baggage = Baggage::new();
+    definition_baggage.insert("partition", "2026-12-01")?;
+    let planner_executor = task_fn(move |ctx| {
+        let added_task_def =
+            TaskDefinition::new(TaskCode::new(ADDED_TASK_CODE), TASK_TIMEOUT).with_baggage(definition_baggage.clone());
+        async move {
+            ctx.job().add_task(added_task_def)?;
+            Ok(TaskOutcome::Completed(Vec::new()))
+        }
+    });
+    let added_executor = task_fn(|_ctx| async { Ok(TaskOutcome::Completed(Vec::new())) });
+    for codec in CODECS {
+        for is_save_contended in [false, true] {
+            let scenario = if is_save_contended {
+                "added-task-baggage-contended"
+            } else {
+                "added-task-baggage"
+            };
+            let state_prefix = build_state_prefix(scenario, codec);
+            let job_def = JobDefinition::new(
+                JobDefinitionId::new(),
+                job_code.clone(),
+                vec![(
+                    TaskDefinition::new(TaskCode::new("planner"), TASK_TIMEOUT),
+                    Arc::clone(&planner_executor),
+                )],
+                vec![(TaskCode::new(ADDED_TASK_CODE), Arc::clone(&added_executor))],
+                Vec::new(),
+                TaskLimits::default(),
+            )?
+            .with_max_iterations(1)?;
+            let context = format!("{} {codec:?} contended: {is_save_contended}", harness.provider_name());
+            let (mut manager_env, contending) = if is_save_contended {
+                let (manager_env, contending) = start_contended_pool(
+                    harness,
+                    &state_prefix,
+                    codec,
+                    job_def,
+                    ContendedSave::OfTask {
+                        code: TaskCode::new("planner"),
+                        status: TaskStatus::Completed,
+                    },
+                )
+                .await?;
+                (manager_env, Some(contending))
+            } else {
+                (
+                    start_pool(harness, &state_prefix, codec, job_def, Arc::new(NoopMetrics)).await?,
+                    None,
+                )
+            };
+            manager_env.wait_for_all_jobs_completion(COMPLETION_TIMEOUT).await?;
+            manager_env.stop().await;
+            let reader = build_reader(harness, &state_prefix, Arc::new(NoopMetrics)).await?;
+
+            let run = read_newest_iteration(&reader, &job_code).await?;
+
+            if let Some(contending) = contending {
+                assert_eq!(
+                    contending.interferences(),
+                    1,
+                    "{context}: the save of the planner's result must have lost its race"
+                );
+            }
+            let added_task = run
+                .tasks()
+                .iter()
+                .find(|task| task.code().as_str() == ADDED_TASK_CODE)
+                .ok_or_else(|| format!("{context}: the added task is stored, read {:?}", run.tasks()))?;
+            assert_eq!(added_task.status(), &TaskStatus::Completed, "{context}");
+            assert_eq!(
+                added_task.baggage(),
+                build_entries(&[("partition", "2026-12-01")]),
+                "{context}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "storage-s3")]
 mod on_s3 {
     use super::{
@@ -719,6 +853,7 @@ mod on_s3 {
         run_a_pool_without_a_hook_stores_no_start_baggage,
         run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution,
         run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before,
+        run_an_added_task_carries_its_definition_baggage, run_an_executor_entry_replaces_the_start_entry_of_its_key,
         run_an_oversized_entry_is_refused_to_the_executor,
         run_executor_baggage_is_saved_with_the_write_ending_its_execution,
         run_start_baggage_is_stored_with_the_save_that_starts_the_task, run_the_executor_names_its_run,
@@ -761,6 +896,28 @@ mod on_s3 {
             ExecutionEnding::Completion,
         )
         .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn executor_baggage_is_saved_with_a_deferred_completion_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_executor_baggage_is_saved_with_the_write_ending_its_execution(
+            &S3ProviderHarness::start().await?,
+            ExecutionEnding::DeferredCompletion,
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_executor_entry_replaces_the_start_entry_of_its_key_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_an_executor_entry_replaces_the_start_entry_of_its_key(&S3ProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_task_carries_its_definition_baggage_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_an_added_task_carries_its_definition_baggage(&S3ProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -833,6 +990,7 @@ mod on_azure {
         run_a_pool_without_a_hook_stores_no_start_baggage,
         run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution,
         run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before,
+        run_an_added_task_carries_its_definition_baggage, run_an_executor_entry_replaces_the_start_entry_of_its_key,
         run_an_oversized_entry_is_refused_to_the_executor,
         run_executor_baggage_is_saved_with_the_write_ending_its_execution,
         run_start_baggage_is_stored_with_the_save_that_starts_the_task, run_the_executor_names_its_run,
@@ -875,6 +1033,29 @@ mod on_azure {
             ExecutionEnding::Completion,
         )
         .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn executor_baggage_is_saved_with_a_deferred_completion_on_azure() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_executor_baggage_is_saved_with_the_write_ending_its_execution(
+            &AzureProviderHarness::start().await?,
+            ExecutionEnding::DeferredCompletion,
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_executor_entry_replaces_the_start_entry_of_its_key_on_azure() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_an_executor_entry_replaces_the_start_entry_of_its_key(&AzureProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_task_carries_its_definition_baggage_on_azure() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_an_added_task_carries_its_definition_baggage(&AzureProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -947,6 +1128,7 @@ mod on_gcs {
         run_a_pool_without_a_hook_stores_no_start_baggage,
         run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution,
         run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before,
+        run_an_added_task_carries_its_definition_baggage, run_an_executor_entry_replaces_the_start_entry_of_its_key,
         run_an_oversized_entry_is_refused_to_the_executor,
         run_executor_baggage_is_saved_with_the_write_ending_its_execution,
         run_start_baggage_is_stored_with_the_save_that_starts_the_task, run_the_executor_names_its_run,
@@ -989,6 +1171,28 @@ mod on_gcs {
             ExecutionEnding::Completion,
         )
         .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn executor_baggage_is_saved_with_a_deferred_completion_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_executor_baggage_is_saved_with_the_write_ending_its_execution(
+            &GcsProviderHarness::start().await?,
+            ExecutionEnding::DeferredCompletion,
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_executor_entry_replaces_the_start_entry_of_its_key_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_an_executor_entry_replaces_the_start_entry_of_its_key(&GcsProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_task_carries_its_definition_baggage_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_an_added_task_carries_its_definition_baggage(&GcsProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
