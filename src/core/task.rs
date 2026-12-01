@@ -678,13 +678,10 @@ pub(crate) struct Task {
     retry: TaskRetry,
     tolerance: DependencyTolerance,
     depends_on: Vec<Uuid>,
-    /// Trace id of the execution the latest start began, as the tracing that execution runs in
-    /// names it; `None` when no trace was recorded for it, or the task was never started.
-    execution_trace_id: Option<String>,
     /// Baggage the task's definition carried, which stays as created.
     definition_baggage: Baggage,
-    /// Baggage set while the latest execution ran; empty until one sets any, and dropped by the
-    /// next start.
+    /// Baggage of the latest execution, beginning with what its start recorded; dropped by the next
+    /// start.
     execution_baggage: Baggage,
 }
 
@@ -712,7 +709,6 @@ pub(crate) struct RestoredTask {
     pub(crate) retry: TaskRetry,
     pub(crate) tolerance: DependencyTolerance,
     pub(crate) depends_on: Vec<Uuid>,
-    pub(crate) execution_trace_id: Option<String>,
     pub(crate) definition_baggage: Baggage,
     pub(crate) execution_baggage: Baggage,
 }
@@ -761,7 +757,6 @@ impl Task {
             retry: TaskRetry::default(),
             tolerance: task_def.tolerance(),
             depends_on,
-            execution_trace_id: None,
             definition_baggage: task_def.baggage().clone(),
             execution_baggage: Baggage::new(),
         }
@@ -793,7 +788,6 @@ impl Task {
             retry: fields.retry,
             tolerance: fields.tolerance,
             depends_on: fields.depends_on,
-            execution_trace_id: fields.execution_trace_id,
             definition_baggage: fields.definition_baggage,
             execution_baggage: fields.execution_baggage,
         }
@@ -889,10 +883,6 @@ impl Task {
 
     pub(crate) fn depends_on(&self) -> &[Uuid] {
         &self.depends_on
-    }
-
-    pub(crate) fn execution_trace_id(&self) -> Option<&str> {
-        self.execution_trace_id.as_deref()
     }
 
     pub(crate) const fn definition_baggage(&self) -> &Baggage {
@@ -1152,20 +1142,16 @@ impl Task {
         if !is_takeover {
             self.attempt += 1;
         }
-        // A trace names one execution and this start begins another, which may go without one: the
-        // trace of the execution before must not pass for it.
-        self.execution_trace_id = None;
-        // Baggage set by an execution describes that execution, as the trace does.
+        // Baggage describes the execution that recorded it; this start begins another, which may
+        // record none, so what the execution before recorded must not pass for this one's.
         self.execution_baggage = Baggage::new();
 
         Ok(())
     }
 
-    /// Records `trace_id`, a W3C trace id, as the trace of the execution the latest start began.
-    /// The next start drops it.
-    #[cfg(feature = "trace-otel")]
-    pub(crate) fn record_execution_trace(&mut self, trace_id: String) {
-        self.execution_trace_id = Some(trace_id);
+    /// Records `start_baggage` as what the execution the latest start began holds so far.
+    pub(crate) fn record_start_baggage(&mut self, start_baggage: Baggage) {
+        self.execution_baggage = start_baggage;
     }
 
     /// Stores `output` as the task's result.
@@ -1718,7 +1704,6 @@ mod tests {
             retry: TaskRetry::WhileBudgetLasts,
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
-            execution_trace_id: None,
             definition_baggage: Baggage::new(),
             execution_baggage: Baggage::new(),
         }
@@ -1776,11 +1761,14 @@ mod tests {
         assert_eq!(task.lifetime_deadline_at(), lifetime_deadline);
     }
 
-    /// A trace names one execution, so a start drops the trace of the execution before it: a takeover
-    /// that records no trace of its own must not pass on the one of the execution it took over.
+    /// Baggage describes one execution, so a start drops the baggage of the execution before it: a
+    /// takeover that records none of its own must not pass on what the execution it took over
+    /// recorded.
     #[test]
-    fn a_start_drops_the_trace_of_the_execution_before_it() {
+    fn a_start_drops_the_baggage_of_the_execution_before_it() {
         let now = Utc::now();
+        let mut execution_baggage = Baggage::new();
+        execution_baggage.insert("attempt", "1").unwrap();
         let mut task = Task::restore(RestoredTask {
             status: TaskStatus::Started,
             processing_by_worker: Some(Uuid::from_u128(1)),
@@ -1788,13 +1776,13 @@ mod tests {
             deadline_at: Some(now - Duration::seconds(1)),
             lifetime_deadline_at: Some(now + Duration::seconds(20)),
             attempt: 1,
-            execution_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string()),
+            execution_baggage,
             ..restored_task_fields()
         });
 
         task.start(Uuid::from_u128(4)).unwrap();
 
-        assert_eq!(task.execution_trace_id(), None);
+        assert!(task.execution_baggage().is_empty());
     }
 
     /// The parent lives no longer than the execution that created the task, so restoring one takes

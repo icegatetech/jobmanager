@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 use super::common::counting_metrics::CountingMetrics;
 use super::common::provider_harness::{ProviderHarness, ProviderStorageRequest};
 use super::common::stored_run::{
-    CODECS, build_job_definition, build_reader, build_state_prefix, read_newest_iteration, start_pool,
+    CODECS, StartNamingHook, build_job_definition, build_reader, build_state_prefix, read_newest_iteration, start_pool,
+    start_pool_with_start_baggage,
 };
 use super::common::waiting::wait_until;
 use super::common::{UnusedJobRegistry, persist_completed_iterations};
@@ -306,7 +307,14 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
             TaskLimits::default(),
         )?
         .with_max_iterations(1)?;
-        let mut manager_env = start_pool(harness, &state_prefix, codec, job_def, Arc::new(NoopMetrics)).await?;
+        let mut manager_env = start_pool_with_start_baggage(
+            harness,
+            &state_prefix,
+            codec,
+            job_def,
+            Arc::new(StartNamingHook::default()),
+        )
+        .await?;
         manager_env.wait_for_all_jobs_completion(Duration::from_secs(15)).await?;
         manager_env.stop().await;
         let reader = build_reader(harness, &state_prefix, Arc::new(NoopMetrics)).await?;
@@ -361,11 +369,9 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
         assert_eq!(upstream.resolution_reason(), "", "{context}");
         assert_eq!(upstream.input(), b"upstream input", "{context}");
         assert_eq!(upstream.output(), b"upstream output", "{context}");
-        assert_eq!(
-            upstream.execution_trace_id(),
-            None,
-            "{context}: no layer traced the run"
-        );
+        let mut upstream_baggage = Baggage::new();
+        upstream_baggage.insert("started", "upstream/1")?;
+        assert_eq!(upstream.baggage(), upstream_baggage, "{context}");
 
         assert_ne!(downstream.id(), upstream.id(), "{context}");
         assert_eq!(downstream.status(), &TaskStatus::Failed, "{context}");
@@ -401,11 +407,9 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
         assert_eq!(downstream.resolution_reason(), FINAL_REFUSAL_REASON, "{context}");
         assert_eq!(downstream.input(), b"downstream input", "{context}");
         assert!(downstream.output().is_empty(), "{context}");
-        assert_eq!(
-            downstream.execution_trace_id(),
-            None,
-            "{context}: no layer traced the run"
-        );
+        let mut downstream_baggage = Baggage::new();
+        downstream_baggage.insert("started", "downstream/1")?;
+        assert_eq!(downstream.baggage(), downstream_baggage, "{context}");
     }
 
     Ok(())

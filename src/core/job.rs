@@ -7,6 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::baggage::Baggage;
 use crate::core::error::{Error, JobError};
 use crate::core::task::{DependencyVerdict, SkipCause, TaskAvailability, TaskRefKind};
 use crate::core::task::{ImmutableTask, Task, TaskCode, TaskDefinition, TaskRef, TaskRetry, TaskStatus};
@@ -863,15 +864,13 @@ impl Job {
         Ok(())
     }
 
-    /// Records `trace_id`, a W3C trace id, as the trace of the execution the latest start of
-    /// `task_id` began.
+    /// Records `start_baggage` as what the latest start of `task_id` began its execution with.
     ///
     /// # Errors
     ///
     /// Returns [`JobError::TaskNotFound`] if the job does not hold the task.
-    #[cfg(feature = "trace-otel")]
-    pub(crate) fn record_task_execution_trace(&mut self, task_id: &Uuid, trace_id: String) -> Result<(), JobError> {
-        Arc::make_mut(self.get_task_arc_mut(task_id)?).record_execution_trace(trace_id);
+    pub(crate) fn record_task_start_baggage(&mut self, task_id: &Uuid, start_baggage: Baggage) -> Result<(), JobError> {
+        Arc::make_mut(self.get_task_arc_mut(task_id)?).record_start_baggage(start_baggage);
         Ok(())
     }
 
@@ -1822,7 +1821,6 @@ mod tests {
             retry: TaskRetry::WhileBudgetLasts,
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
-            execution_trace_id: None,
             definition_baggage: Baggage::new(),
             execution_baggage: Baggage::new(),
         }

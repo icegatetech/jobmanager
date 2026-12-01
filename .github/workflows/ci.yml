@@ -90,11 +90,9 @@ jobs:
       # Integration tests start an S3-compatible container (RustFS) via testcontainers;
       # Docker is available on ubuntu-latest. --test-threads=1 keeps containers from
       # colliding on ports. The Azure and Google Cloud Storage backends have a job each, so
-      # this one starts no emulator it does not need. `trace-otel` is tested here alone: the
-      # worker records an execution's trace only under it, and the other two jobs keep the build
-      # without it tested.
+      # this one starts no emulator it does not need.
       - name: Run tests
-        run: cargo test --verbose --no-default-features --features storage-s3,trace-otel -- --test-threads=1
+        run: cargo test --verbose --no-default-features --features storage-s3 -- --test-threads=1
 
   test-azure:
     name: Test the Azure backend

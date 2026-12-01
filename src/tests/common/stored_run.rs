@@ -4,17 +4,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::manager_env::ManagerEnv;
 use super::provider_harness::{ProviderHarness, ProviderStorageRequest};
 use super::{UnusedJobRegistry, build_poll_schedule_config};
+use crate::core::baggage::Baggage;
 use crate::core::error::Error;
 use crate::core::job::{JobCode, JobDefinition, JobDefinitionId, TaskLimits};
 use crate::core::registry::JobRegistry;
 use crate::core::task::TaskDefinition;
 use crate::execution::executor::TaskExecutor;
 use crate::execution::jobs_manager::JobsManagerConfig;
+use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::storage::JobDefinitionRegistry;
 use crate::storage::reader::{JobRun, JobStateReader};
@@ -77,6 +81,36 @@ pub async fn start_pool(
     job_def: JobDefinition,
     metrics: Arc<dyn MetricsSink>,
 ) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
+    start_pool_with(harness, state_prefix, codec, job_def, metrics, None).await
+}
+
+/// [`start_pool`] whose task starts save what `start_baggage` returns, reporting to nothing.
+pub async fn start_pool_with_start_baggage(
+    harness: &dyn ProviderHarness,
+    state_prefix: &str,
+    codec: JobStateCodecKind,
+    job_def: JobDefinition,
+    start_baggage: Arc<dyn TaskStartBaggage>,
+) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
+    start_pool_with(
+        harness,
+        state_prefix,
+        codec,
+        job_def,
+        Arc::new(NoopMetrics),
+        Some(start_baggage),
+    )
+    .await
+}
+
+async fn start_pool_with(
+    harness: &dyn ProviderHarness,
+    state_prefix: &str,
+    codec: JobStateCodecKind,
+    job_def: JobDefinition,
+    metrics: Arc<dyn MetricsSink>,
+    start_baggage: Option<Arc<dyn TaskStartBaggage>>,
+) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
     let job_registry = Arc::new(JobRegistry::new(vec![job_def.clone()])?);
     let storage = harness
         .build_storage(&ProviderStorageRequest::new(
@@ -92,12 +126,38 @@ pub async fn start_pool(
         JobsManagerConfig {
             worker_count: 1,
             scheduler_config: build_poll_schedule_config(Duration::from_millis(20), Duration::ZERO),
+            start_baggage,
             ..Default::default()
         },
         job_registry,
         vec![job_def],
         metrics,
     )
+}
+
+/// Start hook saving one entry, `started`, that names the start it was asked by as
+/// `<task code>/<iter_num>`, and keeping the job code and task id of every start it was asked by.
+#[derive(Default)]
+pub struct StartNamingHook {
+    seen_starts: Mutex<Vec<(JobCode, Uuid)>>,
+}
+
+impl StartNamingHook {
+    /// The job code and task id of every start the hook was asked by, in the order of the calls.
+    pub fn seen_starts(&self) -> Vec<(JobCode, Uuid)> {
+        self.seen_starts.lock().clone()
+    }
+}
+
+impl TaskStartBaggage for StartNamingHook {
+    fn collect_start_baggage(&self, task: &StartingTask<'_>) -> Baggage {
+        self.seen_starts.lock().push((task.job_code().clone(), task.task_id()));
+        let mut baggage = Baggage::new();
+        baggage
+            .insert("started", format!("{}/{}", task.task_code(), task.iter_num()))
+            .expect("a task code of a case is far below the value limit");
+        baggage
+    }
 }
 
 /// The newest iteration of `job_code`, read whole: the one listing and the one read a console makes

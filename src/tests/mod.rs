@@ -15,7 +15,6 @@ mod container_creation_test;
 mod deadline_expiry_test;
 mod dynamic_task_test;
 mod escaped_job_handle_test;
-mod execution_trace_test;
 mod in_memory_storage_test;
 mod job_cleanup_provider_test;
 #[cfg(feature = "storage-s3")]
@@ -33,6 +32,7 @@ mod request_quota_test;
 mod shutdown_test;
 mod simple_job_test;
 mod skipped_branch_test;
+mod start_baggage_test;
 mod state_reader_test;
 mod task_attempt_limit_test;
 mod task_deadline_cancel_test;

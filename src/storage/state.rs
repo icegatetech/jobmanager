@@ -59,9 +59,6 @@ pub(crate) struct StoredTask {
     tolerance: DependencyTolerance,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     depends_on: Vec<Uuid>,
-    /// Absent from an object written before tasks carried a trace, which reads as no trace recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    execution_trace_id: Option<String>,
     /// Absent from an object written before tasks carried baggage, which reads as none.
     #[serde(default, skip_serializing_if = "Baggage::is_empty")]
     definition_baggage: Baggage,
@@ -91,7 +88,6 @@ impl StoredTask {
             retry: task.retry(),
             tolerance: task.tolerance(),
             depends_on: task.depends_on().to_vec(),
-            execution_trace_id: task.execution_trace_id().map(str::to_string),
             definition_baggage: task.definition_baggage().clone(),
             execution_baggage: task.execution_baggage().clone(),
         }
@@ -119,7 +115,6 @@ impl StoredTask {
             retry: self.retry,
             tolerance: self.tolerance,
             depends_on: self.depends_on,
-            execution_trace_id: self.execution_trace_id,
             definition_baggage: self.definition_baggage,
             execution_baggage: self.execution_baggage,
         })
@@ -493,8 +488,33 @@ mod tests {
         assert_eq!(*persisted_copy_of(&job).metadata(), HashMap::new());
     }
 
-    /// A W3C trace id, written as the reader hands it out.
+    /// A W3C trace id, as a release before baggage stored one on a task under `execution_trace_id`.
     const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    /// What the CBOR codec of that release wrote for the state `json_bytes` holds: the object the
+    /// codec writes now, with [`TRACE_ID`] added to its task under the key the codec no longer has.
+    fn encode_cbor_with_trace_id(json_bytes: &[u8]) -> Vec<u8> {
+        let cbor_bytes = JobStateCodecKind::Cbor
+            .codec()
+            .serialize(&serde_json::from_slice::<StoredJob>(json_bytes).expect("the stored state must parse"))
+            .expect("the state must encode");
+        let mut job_value: ciborium::Value =
+            ciborium::de::from_reader(cbor_bytes.as_slice()).expect("the codec writes CBOR");
+        job_value
+            .as_map_mut()
+            .and_then(|fields| fields.iter_mut().find(|(key, _)| key.as_text() == Some("tasks")))
+            .and_then(|(_, tasks)| tasks.as_array_mut())
+            .and_then(|tasks| tasks.first_mut())
+            .and_then(ciborium::Value::as_map_mut)
+            .expect("the state holds a task")
+            .push((
+                ciborium::Value::Text("execution_trace_id".to_string()),
+                ciborium::Value::Text(TRACE_ID.to_string()),
+            ));
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&job_value, &mut bytes).expect("a CBOR value encodes");
+        bytes
+    }
 
     /// The job `stored_bytes` holds, decoded by `codec` as a backend decodes it.
     fn restore_job_through(codec: JobStateCodecKind, stored_bytes: &[u8]) -> Job {
@@ -505,66 +525,9 @@ mod tests {
             .into_job(None, None, TaskLimits::default(), FIXTURE_VERSION)
     }
 
-    /// An object written before tasks carried a trace id has no such field at all, and has to read
-    /// as a task whose execution recorded no trace - under both codecs - rather than fail to decode.
-    #[test]
-    fn state_without_trace_id_reads_as_none() {
-        let json_bytes = stored_job_json_with_bounds().into_bytes();
-        let cbor_bytes = JobStateCodecKind::Cbor
-            .codec()
-            .serialize(&serde_json::from_slice::<StoredJob>(&json_bytes).expect("the stored state must parse"))
-            .expect("the state must encode");
-
-        for (codec, stored_bytes) in [
-            (JobStateCodecKind::Json, json_bytes),
-            (JobStateCodecKind::Cbor, cbor_bytes),
-        ] {
-            assert!(
-                !stored_bytes
-                    .windows(b"execution_trace_id".len())
-                    .any(|window| window == b"execution_trace_id"),
-                "{codec:?}: the fixture must be an object without the field"
-            );
-
-            let job = restore_job_through(codec, &stored_bytes);
-
-            let task = job.tasks_as_iter().next().expect("the state declares one task");
-            assert_eq!(task.execution_trace_id(), None, "{codec:?}");
-        }
-    }
-
-    /// The trace id is what links a task to the trace of its latest execution, so it has to come
-    /// back from either codec exactly as it is stored, under the key the object names it by.
-    #[test]
-    fn a_stored_trace_id_reads_back_under_both_codecs() {
-        let job = restore_job_from(&stored_job_json(
-            "completed",
-            &format!(r#", "timeout_ms": 5000, "max_lifetime_ms": 7000, "execution_trace_id": "{TRACE_ID}""#),
-        ));
-        let task_id = *job.tasks_as_iter().next().expect("the state declares one task").id();
-
-        for codec in [JobStateCodecKind::Json, JobStateCodecKind::Cbor] {
-            let stored_bytes = codec
-                .codec()
-                .serialize(&StoredJob::from_job(&job))
-                .expect("the state must encode");
-
-            let stored = restore_job_through(codec, &stored_bytes);
-
-            assert_eq!(
-                stored
-                    .find_task(&task_id)
-                    .expect("the task must survive the save")
-                    .execution_trace_id(),
-                Some(TRACE_ID),
-                "{codec:?}"
-            );
-        }
-    }
-
     /// An object written before tasks carried baggage has neither map, and has to read as a task
-    /// with both empty - under both codecs - whatever else it holds, a trace id written by the
-    /// release before baggage included.
+    /// with both empty - under both codecs - whatever else it holds: a trace id, which the release
+    /// before baggage stored and this one no longer has, included.
     #[test]
     fn stored_task_without_baggage_reads_with_empty_maps() {
         let json_bytes = stored_job_json(
@@ -572,15 +535,19 @@ mod tests {
             &format!(r#", "timeout_ms": 5000, "max_lifetime_ms": 7000, "execution_trace_id": "{TRACE_ID}""#),
         )
         .into_bytes();
-        let cbor_bytes = JobStateCodecKind::Cbor
-            .codec()
-            .serialize(&serde_json::from_slice::<StoredJob>(&json_bytes).expect("the stored state must parse"))
-            .expect("the state must encode");
+        let cbor_bytes = encode_cbor_with_trace_id(&json_bytes);
 
         for (codec, stored_bytes) in [
             (JobStateCodecKind::Json, json_bytes),
             (JobStateCodecKind::Cbor, cbor_bytes),
         ] {
+            assert!(
+                stored_bytes
+                    .windows(b"execution_trace_id".len())
+                    .any(|window| window == b"execution_trace_id"),
+                "{codec:?}: the fixture must be an object carrying the trace id"
+            );
+
             let job = restore_job_through(codec, &stored_bytes);
 
             let task = job.tasks_as_iter().next().expect("the state declares one task");

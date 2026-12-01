@@ -2,15 +2,11 @@ use std::{any::Any, collections::HashMap, future::Future, panic::AssertUnwindSaf
 
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
-#[cfg(feature = "trace-otel")]
-use opentelemetry::trace::TraceContextExt;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, debug, error, info, warn};
-#[cfg(feature = "trace-otel")]
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 use crate::core::error::{InternalError, JobError};
@@ -20,6 +16,7 @@ use crate::core::task::{Task, TaskCode, TaskResolution, TaskRetry};
 use crate::execution::executor::{TaskOutcome, TaskResult};
 use crate::execution::job_cleaner::JobIterationStarted;
 use crate::execution::job_handle::{JobHandle, JobHandleImpl, JobHandleState};
+use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 use crate::execution::task_context::TaskContext;
 use crate::infra::metrics::MetricsSink;
 use crate::infra::retrier::{Retrier, RetrierConfig, RetryStep};
@@ -87,6 +84,7 @@ pub(crate) struct WorkerContext {
     pub(crate) metrics: Arc<dyn MetricsSink>,
     pub(crate) iteration_notifier: Option<mpsc::Sender<JobIterationStarted>>,
     pub(crate) finished_iterations: Arc<dyn FinishedIterationSink>,
+    pub(crate) start_baggage: Option<Arc<dyn TaskStartBaggage>>,
 }
 
 /// A task whose start [`Worker::start_task`] wrote, together with the state that write stored and
@@ -191,6 +189,7 @@ pub(crate) struct Worker {
     metrics: Arc<dyn MetricsSink>,
     iteration_notifier: Option<mpsc::Sender<JobIterationStarted>>,
     finished_iterations: Arc<dyn FinishedIterationSink>,
+    start_baggage: Option<Arc<dyn TaskStartBaggage>>,
     // TODO(med): combine metrics, iteration_notifier, finished_iterations so that the worker simply publishes the event, and subscribers process the event themselves.
 }
 
@@ -203,6 +202,7 @@ impl Worker {
             metrics,
             iteration_notifier,
             finished_iterations,
+            start_baggage,
         } = context;
 
         Self {
@@ -213,6 +213,7 @@ impl Worker {
             metrics,
             iteration_notifier,
             finished_iterations,
+            start_baggage,
         }
     }
 
@@ -460,11 +461,12 @@ impl Worker {
         debug!("Task '{}' started", task_id);
 
         // Created before the start is written, so that the write marking the task started also
-        // carries the trace its execution runs in, and a worker dying mid-execution leaves it behind.
+        // carries the start baggage, which the hook collects inside the execution's span.
         let execution_span = self.build_execution_span(&job, task_id, &task_code);
-        #[cfg(feature = "trace-otel")]
-        if let Some(trace_id) = Self::find_trace_id(&execution_span) {
-            job.record_task_execution_trace(&task_id, trace_id)?;
+        if let Some(start_baggage) = &self.start_baggage {
+            let starting_task = StartingTask::new(&job_code, job.iter_num(), task_id, &task_code, &execution_span);
+            let baggage = execution_span.in_scope(|| start_baggage.collect_start_baggage(&starting_task));
+            job.record_task_start_baggage(&task_id, baggage)?;
         }
 
         let task_id_clone = task_id;
@@ -532,16 +534,6 @@ impl Worker {
             task_id = %task_id,
             task_code = %task_code,
         )
-    }
-
-    /// The trace the OpenTelemetry layer gave `span`, as a W3C trace id; `None` when no such layer
-    /// saw the span, which leaves it without a valid one.
-    #[cfg(feature = "trace-otel")]
-    fn find_trace_id(span: &Span) -> Option<String> {
-        let context = span.context();
-        let otel_span = context.span();
-        let span_context = otel_span.span_context();
-        span_context.is_valid().then(|| span_context.trace_id().to_string())
     }
 
     /// Executes a task whose start [`Self::start_task`] wrote, in the span that start created, and
@@ -1121,6 +1113,7 @@ mod tests {
                 metrics,
                 iteration_notifier: None,
                 finished_iterations: Arc::new(IgnoredIterations),
+                start_baggage: None,
             },
         ))
     }

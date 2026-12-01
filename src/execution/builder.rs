@@ -8,6 +8,7 @@ use crate::execution::executor::TaskExecutor;
 use crate::execution::job_cleaner::JobCleanerConfig;
 use crate::execution::jobs_manager::{JobsManager, JobsManagerConfig};
 use crate::execution::scheduler::PollSchedulerConfig;
+use crate::execution::start_baggage::TaskStartBaggage;
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::infra::retrier::RetrierConfig;
 #[cfg(feature = "storage-azure")]
@@ -176,6 +177,7 @@ pub struct JobsManagerBuilder {
     retrier_config: Option<RetrierConfig>,
     cleaner_config: JobCleanerConfig,
     metrics: Arc<dyn MetricsSink>,
+    start_baggage: Option<Arc<dyn TaskStartBaggage>>,
 }
 
 impl Default for JobsManagerBuilder {
@@ -199,6 +201,7 @@ impl JobsManagerBuilder {
             retrier_config: None,
             cleaner_config: defaults.cleaner_config,
             metrics: Arc::new(NoopMetrics),
+            start_baggage: defaults.start_baggage,
         }
     }
 
@@ -258,6 +261,15 @@ impl JobsManagerBuilder {
     #[must_use]
     pub fn metrics(mut self, sink: Arc<dyn MetricsSink>) -> Self {
         self.metrics = sink;
+        self
+    }
+
+    /// Has every task start save what `hook` returns as the start of its execution's baggage; see
+    /// [`TaskStartBaggage`] for when it is asked and what becomes of the entries. Without one, a
+    /// start saves none.
+    #[must_use]
+    pub fn start_baggage(mut self, hook: Arc<dyn TaskStartBaggage>) -> Self {
+        self.start_baggage = Some(hook);
         self
     }
 
@@ -387,6 +399,7 @@ impl JobsManagerBuilder {
             )?,
             retrier_config: self.retrier_config.unwrap_or_default(),
             cleaner_config: self.cleaner_config,
+            start_baggage: self.start_baggage,
         };
         JobsManager::new(storage, config, registry, self.metrics)
     }
@@ -482,7 +495,9 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
+    use crate::core::baggage::Baggage;
     use crate::execution::executor::{TaskOutcome, task_fn};
+    use crate::execution::start_baggage::StartingTask;
 
     fn noop_executor() -> Arc<dyn TaskExecutor> {
         task_fn(|_ctx| async { Ok(TaskOutcome::empty()) })
@@ -881,6 +896,50 @@ mod tests {
         }
 
         handle.shutdown().await?;
+        Ok(())
+    }
+
+    /// Counts the starts it is asked by and returns no entry.
+    #[derive(Default)]
+    struct StartCountingHook {
+        starts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TaskStartBaggage for StartCountingHook {
+        fn collect_start_baggage(&self, _task: &StartingTask<'_>) -> Baggage {
+            self.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Baggage::new()
+        }
+    }
+
+    /// The hook reaches the workers only through `build`, which the stored-state cases skip by
+    /// assembling their pool themselves; what a start saves from it is asserted in
+    /// `start_baggage_test`.
+    #[tokio::test]
+    async fn a_start_baggage_hook_set_on_the_builder_is_asked_by_each_start() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let hook = Arc::new(StartCountingHook::default());
+        let manager = JobsManagerBuilder::new()
+            .in_memory()
+            .poll_interval(Duration::from_millis(10))
+            .start_baggage(Arc::clone(&hook) as Arc<dyn TaskStartBaggage>)
+            .job("j", |j| {
+                j.max_iterations(1);
+                j.add_task(task("a"), noop_executor());
+                j.add_task(task("b"), noop_executor());
+            })
+            .build()
+            .await?;
+
+        let handle = manager.start()?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            handle.wait_for_job_completion(&JobCode::new("j")),
+        )
+        .await??;
+        handle.shutdown().await?;
+
+        assert_eq!(hook.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
         Ok(())
     }
 

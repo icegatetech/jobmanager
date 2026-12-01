@@ -6,10 +6,9 @@ use uuid::Uuid;
 
 use super::common::counting_metrics::CountingMetrics;
 use super::common::manager_env::ManagerEnv;
-#[cfg(feature = "trace-otel")]
-use super::common::opentelemetry_layer::install_opentelemetry_layer;
 use super::common::provider_harness::{ProviderHarness, ProviderStorageRequest};
 use super::common::storage_wrapper::{ContendedSave, ContendingStorage, IterationSettlingStorage};
+use super::common::stored_run::StartNamingHook;
 use super::common::waiting::{
     CONDITION_TIMEOUT, OBSERVATION_WINDOW, measure_settled_requests, wait_until, wait_until_job_is_processed,
 };
@@ -22,6 +21,7 @@ use crate::execution::executor::{TaskExecutor, TaskOutcome, task_fn};
 use crate::execution::job_cleaner::{JobCleaner, JobCleanerConfig};
 use crate::execution::jobs_manager::JobsManagerConfig;
 use crate::execution::scheduler::PollSchedulerConfig;
+use crate::execution::start_baggage::TaskStartBaggage;
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::storage::cached::CachedStorage;
 use crate::storage::paths::JobPaths;
@@ -102,17 +102,40 @@ fn start_pool_on_with_scheduler_config(
     job_def: JobDefinition,
     scheduler_config: PollSchedulerConfig,
 ) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
-    ManagerEnv::new(
-        Arc::new(CachedStorage::new(store, Arc::new(NoopMetrics))) as Arc<dyn Storage>,
+    start_pool_on_with_config(
+        store,
+        job_registry,
+        job_def,
         JobsManagerConfig {
             worker_count,
             scheduler_config,
-            cleaner_config: JobCleanerConfig {
-                enabled: false,
-                ..Default::default()
-            },
+            ..build_pool_config()
+        },
+    )
+}
+
+/// What every pool under test runs with besides the settings a scenario names: cleanup off, so no
+/// trim of the tail lands in a count.
+fn build_pool_config() -> JobsManagerConfig {
+    JobsManagerConfig {
+        cleaner_config: JobCleanerConfig {
+            enabled: false,
             ..Default::default()
         },
+        ..Default::default()
+    }
+}
+
+/// The pool under test, `store` behind the read cache, running with `config`.
+fn start_pool_on_with_config(
+    store: Arc<dyn Storage>,
+    job_registry: Arc<JobRegistry>,
+    job_def: JobDefinition,
+    config: JobsManagerConfig,
+) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
+    ManagerEnv::new(
+        Arc::new(CachedStorage::new(store, Arc::new(NoopMetrics))) as Arc<dyn Storage>,
+        config,
         job_registry,
         vec![job_def],
     )
@@ -354,24 +377,34 @@ async fn run_running_a_single_task_job_once_costs_four_requests(
     Ok(())
 }
 
-/// Run quota of the single-task run above, with an OpenTelemetry layer over the pool's spans: the
-/// same four requests it costs without one. The trace id of the execution travels in the write that
-/// starts the task, so recording it costs no request of its own; the trace id the stored task
-/// carries is what proves one was recorded at all.
+/// Run quota of the single-task run above, on a pool with a start hook: the same four requests it
+/// costs without one. The start baggage travels in the write that starts the task, so saving it
+/// costs no request of its own; the entry the stored task carries is what proves one was saved at
+/// all.
 ///
-/// Checked by recording the trace id in a save of its own after the start: a second write of the
+/// Checked by saving the start baggage in a write of its own after the start: a second write of the
 /// started task, and the `PUT`s go from three to four.
-#[cfg(feature = "trace-otel")]
-async fn run_running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests(
+async fn run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(
     harness: &dyn ProviderHarness,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _opentelemetry_layer = install_opentelemetry_layer();
     let metrics = Arc::new(CountingMetrics::default());
-    let job_code = JobCode::new("traced_single_run_job");
+    let job_code = JobCode::new("start_hook_single_run_job");
     let job_def =
         build_job_definition(&job_code, task_fn(|_ctx| async { Ok(TaskOutcome::empty()) }))?.with_max_iterations(1)?;
-    let probe = build_state_probe(harness, "traced-single-run", &job_def).await?;
-    let env = start_pool(harness, "traced-single-run", 1, job_def, &metrics).await?;
+    let probe = build_state_probe(harness, "start-hook-single-run", &job_def).await?;
+    let job_registry = Arc::new(JobRegistry::new(vec![job_def.clone()])?);
+    let store = build_measured_store(harness, "start-hook-single-run", &job_registry, &metrics).await?;
+    let env = start_pool_on_with_config(
+        store,
+        job_registry,
+        job_def,
+        JobsManagerConfig {
+            worker_count: 1,
+            scheduler_config: super::common::build_poll_schedule_config(POLL_INTERVAL, Duration::ZERO),
+            start_baggage: Some(Arc::new(StartNamingHook::default()) as Arc<dyn TaskStartBaggage>),
+            ..build_pool_config()
+        },
+    )?;
 
     env.wait_for_all_jobs_completion(CONDITION_TIMEOUT).await?;
     let requests = measure_settled_requests(
@@ -391,13 +424,13 @@ async fn run_running_a_single_task_job_once_with_an_opentelemetry_layer_costs_fo
         .next()
         .ok_or("the stored iteration must hold its task")?;
     assert!(
-        stored_task.execution_trace_id().is_some(),
-        "the budget is only about a run whose execution recorded a trace"
+        !stored_task.execution_baggage().is_empty(),
+        "the budget is only about a run whose start saved a baggage"
     );
     assert_eq!(
         metrics.storage_operations("PUT", "OK"),
         3,
-        "creating the job, starting its task and finishing it are the only writes a traced run makes"
+        "creating the job, starting its task and finishing it are the only writes a run with a start hook makes"
     );
     assert_eq!(
         metrics.storage_operations("LIST", "OK"),
@@ -1444,8 +1477,6 @@ async fn run_reading_a_listed_iteration_costs_one_listing_and_one_get(
 /// holds - and the break that was used to check it - is written once on the body it runs.
 #[cfg(feature = "storage-s3")]
 mod on_s3 {
-    #[cfg(feature = "trace-otel")]
-    use super::run_running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests;
     use super::{
         run_a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing,
         run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store,
@@ -1460,6 +1491,7 @@ mod on_s3 {
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
         run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
     };
@@ -1494,15 +1526,12 @@ mod on_s3 {
         run_running_a_single_task_job_once_costs_four_requests(&S3ProviderHarness::start().await?).await
     }
 
-    #[cfg(feature = "trace-otel")]
-    #[tokio::test]
-    async fn running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests_on_s3()
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_a_single_task_job_once_with_a_start_hook_costs_four_requests_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests(
-            &S3ProviderHarness::start().await?,
-        )
-        .await
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(&S3ProviderHarness::start().await?)
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1633,6 +1662,7 @@ mod on_azure {
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
         run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
     };
@@ -1669,6 +1699,14 @@ mod on_azure {
     async fn running_a_single_task_job_once_costs_four_requests_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_running_a_single_task_job_once_costs_four_requests(&AzureProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_a_single_task_job_once_with_a_start_hook_costs_four_requests_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(&AzureProviderHarness::start().await?)
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1806,6 +1844,7 @@ mod on_gcs {
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
         run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
     };
@@ -1838,6 +1877,14 @@ mod on_gcs {
     async fn running_a_single_task_job_once_costs_four_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_running_a_single_task_job_once_costs_four_requests(&GcsProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_a_single_task_job_once_with_a_start_hook_costs_four_requests_on_gcs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(&GcsProviderHarness::start().await?)
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

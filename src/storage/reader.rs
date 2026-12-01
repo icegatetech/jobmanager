@@ -592,30 +592,6 @@ impl TaskRun {
         self.task.output()
     }
 
-    /// Trace id of the task's latest execution: the W3C trace id the worker that started it
-    /// recorded, returned as the state object holds it. It is stored by the same write that marked
-    /// the task started, so a task whose worker died while its executor ran still names the trace
-    /// that execution ran in.
-    ///
-    /// A worker records one only when it is built with the `trace-otel` feature and the INFO-level
-    /// `execute_task` span of the `jobmanager` target, which the execution runs in, reaches an
-    /// OpenTelemetry layer. `None` before the first start, and wherever nothing was recorded or
-    /// kept - none of which anything reports:
-    ///
-    /// - no `tracing-opentelemetry` layer is installed, or the subscriber's filter disables that
-    ///   span;
-    /// - the layer comes from a `tracing-opentelemetry` release line other than the one this crate's
-    ///   `Cargo.toml` depends on, which also fixes the `opentelemetry` line the tracer comes from:
-    ///   the trace is read through that release's own types, and a layer of another release does
-    ///   not carry them;
-    /// - a worker that predates the trace id has written the state since.
-    ///
-    /// The id is recorded whatever the sampler decided, so it may name a trace that was never
-    /// exported.
-    pub fn execution_trace_id(&self) -> Option<&str> {
-        self.task.execution_trace_id()
-    }
-
     /// The task's baggage: what its execution set over what its definition carried, a key both
     /// hold reading as the execution's value.
     ///

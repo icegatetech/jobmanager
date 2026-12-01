@@ -143,6 +143,7 @@ pub use chrono::{DateTime, TimeDelta, Utc};
 #[cfg(feature = "metrics-otel")]
 pub use opentelemetry::metrics::Meter;
 pub use tokio_util::sync::CancellationToken;
+pub use tracing::Span;
 pub use uuid::Uuid;
 
 // These re-exports form the crate's public API. Code inside the crate imports by the owner
@@ -166,6 +167,7 @@ pub use crate::execution::executor::{TaskExecutor, TaskOutcome, TaskResult, task
 pub use crate::execution::job_cleaner::JobCleanerConfig;
 pub use crate::execution::job_handle::JobHandle;
 pub use crate::execution::jobs_manager::{JobsManager, JobsManagerHandle};
+pub use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 pub use crate::execution::task_context::TaskContext;
 pub use crate::infra::metrics::{MetricsSink, NoopMetrics};
 #[cfg(feature = "metrics-otel")]
