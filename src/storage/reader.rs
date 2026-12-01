@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::core::baggage::Baggage;
 use crate::core::error::{Error, Result};
 use crate::core::job::{JobCode, JobStatus};
 use crate::core::task::{DependencyTolerance, Task, TaskCode, TaskCondition, TaskRetry, TaskStatus};
@@ -595,12 +594,11 @@ impl TaskRun {
     /// The task's baggage: what its execution set over what its definition carried, a key both
     /// hold reading as the execution's value.
     ///
-    /// The crate stores the entries and never reads them. The returned map is a view for reading,
-    /// not one a definition could have been given: together the two may pass the total limit.
-    pub fn baggage(&self) -> Baggage {
-        let mut baggage = self.task.definition_baggage().clone();
-        baggage.overlay(self.task.execution_baggage());
-        baggage
+    /// The crate stores the entries and never reads them. A plain map rather than a
+    /// [`Baggage`](crate::Baggage), because it is a view for reading and not one a task could be
+    /// given: together the two may pass the limits.
+    pub fn baggage(&self) -> BTreeMap<String, String> {
+        self.task.definition_baggage().overlay(self.task.execution_baggage())
     }
 
     /// What the task's state means at `now`, by the rules the workers act on. The moment is the

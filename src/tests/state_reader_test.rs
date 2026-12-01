@@ -5,6 +5,7 @@
 //! whatever the state was written with, so the CBOR run is also the case where the configuration's
 //! codec would be the wrong one.
 
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -228,9 +229,10 @@ async fn run_reader_returns_definition_baggage_merged_under_execution_baggage(
     let mut definition_baggage = Baggage::new();
     definition_baggage.insert("k", "definition")?;
     definition_baggage.insert("only", "d")?;
-    let mut expected_baggage = Baggage::new();
-    expected_baggage.insert("k", "execution")?;
-    expected_baggage.insert("only", "d")?;
+    let expected_baggage = BTreeMap::from([
+        ("k".to_string(), "execution".to_string()),
+        ("only".to_string(), "d".to_string()),
+    ]);
     for codec in CODECS {
         let state_prefix = build_state_prefix("baggage", codec);
         let job_def = build_job_definition(
@@ -376,9 +378,11 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
         assert_eq!(upstream.resolution_reason(), "", "{context}");
         assert_eq!(upstream.input(), b"upstream input", "{context}");
         assert_eq!(upstream.output(), b"upstream output", "{context}");
-        let mut upstream_baggage = Baggage::new();
-        upstream_baggage.insert("started", "upstream/1")?;
-        assert_eq!(upstream.baggage(), upstream_baggage, "{context}");
+        assert_eq!(
+            upstream.baggage(),
+            BTreeMap::from([("started".to_string(), "upstream/1".to_string())]),
+            "{context}"
+        );
 
         assert_ne!(downstream.id(), upstream.id(), "{context}");
         assert_eq!(downstream.status(), &TaskStatus::Failed, "{context}");
@@ -414,9 +418,11 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
         assert_eq!(downstream.resolution_reason(), FINAL_REFUSAL_REASON, "{context}");
         assert_eq!(downstream.input(), b"downstream input", "{context}");
         assert!(downstream.output().is_empty(), "{context}");
-        let mut downstream_baggage = Baggage::new();
-        downstream_baggage.insert("started", "downstream/1")?;
-        assert_eq!(downstream.baggage(), downstream_baggage, "{context}");
+        assert_eq!(
+            downstream.baggage(),
+            BTreeMap::from([("started".to_string(), "downstream/1".to_string())]),
+            "{context}"
+        );
     }
 
     Ok(())

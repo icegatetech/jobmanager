@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -59,11 +61,14 @@ pub(crate) struct StoredTask {
     tolerance: DependencyTolerance,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     depends_on: Vec<Uuid>,
-    /// Absent from an object written before tasks carried baggage, which reads as none.
-    #[serde(default, skip_serializing_if = "Baggage::is_empty")]
-    definition_baggage: Baggage,
-    #[serde(default, skip_serializing_if = "Baggage::is_empty")]
-    execution_baggage: Baggage,
+    /// Plain maps, not [`Baggage`]s: the limits a baggage is built under are what bound the maps an
+    /// object carries, but an object reads back whatever limits its writer held them to. Ordered,
+    /// so the same entries always write the same bytes; absent from an object written before tasks
+    /// carried baggage, which reads as none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    definition_baggage: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    execution_baggage: BTreeMap<String, String>,
 }
 
 impl StoredTask {
@@ -88,8 +93,8 @@ impl StoredTask {
             retry: task.retry(),
             tolerance: task.tolerance(),
             depends_on: task.depends_on().to_vec(),
-            definition_baggage: task.definition_baggage().clone(),
-            execution_baggage: task.execution_baggage().clone(),
+            definition_baggage: task.definition_baggage().entries().clone(),
+            execution_baggage: task.execution_baggage().entries().clone(),
         }
     }
 
@@ -115,8 +120,8 @@ impl StoredTask {
             retry: self.retry,
             tolerance: self.tolerance,
             depends_on: self.depends_on,
-            definition_baggage: self.definition_baggage,
-            execution_baggage: self.execution_baggage,
+            definition_baggage: Baggage::from_entries_unchecked(self.definition_baggage),
+            execution_baggage: Baggage::from_entries_unchecked(self.execution_baggage),
         })
     }
 }
@@ -256,7 +261,7 @@ pub(crate) fn copy_persisted_state(job: &Job) -> Job {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use super::*;
     use crate::core::task::SkipCause;
@@ -491,9 +496,9 @@ mod tests {
     /// A W3C trace id, as a release before baggage stored one on a task under `execution_trace_id`.
     const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 
-    /// What the CBOR codec of that release wrote for the state `json_bytes` holds: the object the
-    /// codec writes now, with [`TRACE_ID`] added to its task under the key the codec no longer has.
-    fn encode_cbor_with_trace_id(json_bytes: &[u8]) -> Vec<u8> {
+    /// What the CBOR codec writes for the state `json_bytes` holds, with `task_fields` added to its
+    /// task as they are - fields the codec itself would not write, or would not read back.
+    fn encode_cbor_with_task_fields(json_bytes: &[u8], task_fields: Vec<(&str, ciborium::Value)>) -> Vec<u8> {
         let cbor_bytes = JobStateCodecKind::Cbor
             .codec()
             .serialize(&serde_json::from_slice::<StoredJob>(json_bytes).expect("the stored state must parse"))
@@ -507,10 +512,11 @@ mod tests {
             .and_then(|tasks| tasks.first_mut())
             .and_then(ciborium::Value::as_map_mut)
             .expect("the state holds a task")
-            .push((
-                ciborium::Value::Text("execution_trace_id".to_string()),
-                ciborium::Value::Text(TRACE_ID.to_string()),
-            ));
+            .extend(
+                task_fields
+                    .into_iter()
+                    .map(|(key, value)| (ciborium::Value::Text(key.to_string()), value)),
+            );
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&job_value, &mut bytes).expect("a CBOR value encodes");
         bytes
@@ -535,7 +541,11 @@ mod tests {
             &format!(r#", "timeout_ms": 5000, "max_lifetime_ms": 7000, "execution_trace_id": "{TRACE_ID}""#),
         )
         .into_bytes();
-        let cbor_bytes = encode_cbor_with_trace_id(&json_bytes);
+        // What the CBOR codec of that release wrote: the trace id under the key the codec no longer has.
+        let cbor_bytes = encode_cbor_with_task_fields(
+            &json_bytes,
+            vec![("execution_trace_id", ciborium::Value::Text(TRACE_ID.to_string()))],
+        );
 
         for (codec, stored_bytes) in [
             (JobStateCodecKind::Json, json_bytes),
@@ -565,8 +575,8 @@ mod tests {
         execution_baggage.insert("b", "\u{fc}").expect("fits");
         let mut stored_job =
             serde_json::from_str::<StoredJob>(&stored_job_json_with_bounds()).expect("the stored state must parse");
-        stored_job.tasks[0].definition_baggage = definition_baggage.clone();
-        stored_job.tasks[0].execution_baggage = execution_baggage.clone();
+        stored_job.tasks[0].definition_baggage = definition_baggage.entries().clone();
+        stored_job.tasks[0].execution_baggage = execution_baggage.entries().clone();
         let job = stored_job.into_job(None, None, TaskLimits::default(), FIXTURE_VERSION);
 
         for codec in [JobStateCodecKind::Json, JobStateCodecKind::Cbor] {
@@ -581,5 +591,57 @@ mod tests {
             assert_eq!(task.definition_baggage(), &definition_baggage, "{codec:?}");
             assert_eq!(task.execution_baggage(), &execution_baggage, "{codec:?}");
         }
+    }
+
+    /// The limits bound what is added to a baggage, never what a state already holds: maps past
+    /// every one of them - an empty key, a key and a value too long, a map past the total - read
+    /// back as written under both codecs, so state a worker wrote under other limits is not refused.
+    #[test]
+    fn stored_task_with_baggage_past_the_limits_reads_back_as_written() {
+        let definition_entries = BTreeMap::from([
+            (String::new(), "empty key".to_string()),
+            ("k".repeat(129), "v".to_string()),
+            ("long".to_string(), "v".repeat(257)),
+        ]);
+        let execution_entries = (0..6)
+            .map(|position| (format!("{position:0>128}"), "v".repeat(256)))
+            .collect::<BTreeMap<_, _>>();
+        let bounds = r#", "timeout_ms": 5000, "max_lifetime_ms": 7000"#;
+        let json_bytes = stored_job_json(
+            "completed",
+            &format!(
+                r#"{bounds}, "definition_baggage": {}, "execution_baggage": {}"#,
+                serde_json::to_string(&definition_entries).expect("a map serializes"),
+                serde_json::to_string(&execution_entries).expect("a map serializes"),
+            ),
+        )
+        .into_bytes();
+        let cbor_bytes = encode_cbor_with_task_fields(
+            stored_job_json("completed", bounds).as_bytes(),
+            vec![
+                ("definition_baggage", encode_cbor_map(&definition_entries)),
+                ("execution_baggage", encode_cbor_map(&execution_entries)),
+            ],
+        );
+
+        for (codec, stored_bytes) in [
+            (JobStateCodecKind::Json, json_bytes),
+            (JobStateCodecKind::Cbor, cbor_bytes),
+        ] {
+            let job = restore_job_through(codec, &stored_bytes);
+
+            let task = job.tasks_as_iter().next().expect("the state declares one task");
+            assert_eq!(task.definition_baggage().entries(), &definition_entries, "{codec:?}");
+            assert_eq!(task.execution_baggage().entries(), &execution_entries, "{codec:?}");
+        }
+    }
+
+    fn encode_cbor_map(entries: &BTreeMap<String, String>) -> ciborium::Value {
+        ciborium::Value::Map(
+            entries
+                .iter()
+                .map(|(key, value)| (ciborium::Value::Text(key.clone()), ciborium::Value::Text(value.clone())))
+                .collect(),
+        )
     }
 }

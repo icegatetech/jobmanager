@@ -1,6 +1,7 @@
 //! The baggage of a task's executions - what the pool's start hook began each one with and what its
 //! executor added - read back through the reader of the stored state, once per codec.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -127,11 +128,9 @@ async fn run_start_baggage_is_stored_with_the_save_that_starts_the_task(
             "{} {codec:?}: the read must find the state the start stored",
             harness.provider_name()
         );
-        let mut expected_baggage = Baggage::new();
-        expected_baggage.insert("started", "held/1")?;
         assert_eq!(
             task.baggage(),
-            expected_baggage,
+            build_entries(&[("started", "held/1")]),
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -200,11 +199,9 @@ async fn run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution
             "{} {codec:?}: the retry must have completed the task",
             harness.provider_name()
         );
-        let mut expected_baggage = Baggage::new();
-        expected_baggage.insert("attempt", "2")?;
         assert_eq!(
             task.baggage(),
-            expected_baggage,
+            build_entries(&[("attempt", "2")]),
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -242,7 +239,7 @@ async fn run_a_pool_without_a_hook_stores_no_start_baggage(
             "{} {codec:?}: the task must have been executed",
             harness.provider_name()
         );
-        assert_eq!(task.baggage(), Baggage::new(), "{} {codec:?}", harness.provider_name());
+        assert_eq!(task.baggage(), BTreeMap::new(), "{} {codec:?}", harness.provider_name());
     }
 
     Ok(())
@@ -289,13 +286,12 @@ async fn run_the_hook_sees_the_execution_span(harness: &dyn ProviderHarness) -> 
     Ok(())
 }
 
-/// A baggage holding `entries`, for an expectation stated entry by entry.
-fn build_baggage(entries: &[(&str, &str)]) -> Result<Baggage, BaggageError> {
-    let mut baggage = Baggage::new();
-    for (key, value) in entries {
-        baggage.insert(*key, *value)?;
-    }
-    Ok(baggage)
+/// The map the reader returns for a task holding `entries`, for an expectation stated entry by entry.
+fn build_entries(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
 }
 
 /// Runs `job_def`, whose one iteration plans one task, to its end on a pool whose starts a
@@ -412,7 +408,7 @@ async fn run_executor_baggage_is_saved_with_the_write_ending_its_execution(
         );
         assert_eq!(
             task.baggage(),
-            build_baggage(&[("started", "ending/1"), (key, value)])?,
+            build_entries(&[("started", "ending/1"), (key, value)]),
             "{} {codec:?} {ending:?}",
             harness.provider_name()
         );
@@ -474,7 +470,7 @@ async fn run_a_cancelled_execution_saves_no_baggage(
         );
         assert_eq!(
             task.baggage(),
-            build_baggage(&[("started", "held/1")])?,
+            build_entries(&[("started", "held/1")]),
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -540,7 +536,7 @@ async fn run_a_closed_handle_refuses_baggage(harness: &dyn ProviderHarness) -> R
         };
         assert_eq!(
             task.baggage(),
-            build_baggage(&[("started", "escaping/1")])?,
+            build_entries(&[("started", "escaping/1")]),
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -600,7 +596,7 @@ async fn run_an_oversized_entry_is_refused_to_the_executor(
         );
         assert_eq!(
             task.baggage(),
-            build_baggage(&[("started", "oversized/1"), ("at_limit", &value_at_limit)])?,
+            build_entries(&[("started", "oversized/1"), ("at_limit", &value_at_limit)]),
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -710,7 +706,7 @@ async fn run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before
             "{} {codec:?}: the read must find the state the retry's start stored",
             harness.provider_name()
         );
-        assert_eq!(task.baggage(), Baggage::new(), "{} {codec:?}", harness.provider_name());
+        assert_eq!(task.baggage(), BTreeMap::new(), "{} {codec:?}", harness.provider_name());
     }
 
     Ok(())

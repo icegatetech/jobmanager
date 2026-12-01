@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
 /// Longest key of a [`Baggage`] entry, in bytes.
@@ -12,7 +12,7 @@ pub const MAX_BAGGAGE_VALUE_BYTES: usize = 256;
 /// Most bytes all the keys and values of one [`Baggage`] may hold together.
 pub const MAX_BAGGAGE_BYTES: usize = 2048;
 
-/// Why a [`Baggage`] refused an entry. The map is left as it was.
+/// Why a [`Baggage`] refused an entry, or a map of entries it was built from.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum BaggageError {
     /// The key is empty.
@@ -37,29 +37,66 @@ pub enum BaggageError {
         bytes: usize,
     },
 
-    /// The entry would take the map past [`MAX_BAGGAGE_BYTES`].
+    /// The entries would take the map past [`MAX_BAGGAGE_BYTES`].
     #[error("baggage would be {bytes} bytes, past the limit of {MAX_BAGGAGE_BYTES}")]
     TooLarge {
-        /// What the map would hold in bytes with the entry.
+        /// What the map would hold, in bytes.
         bytes: usize,
     },
 }
 
-/// Open key-value pairs a task carries, which this crate stores and hands back but never reads.
+/// Open key-value pairs a task carries, which this crate keeps with the task and hands back but
+/// never reads.
 ///
-/// What the keys mean is the consumer's business. The bounds keep the stored state from growing
-/// with them: [`MAX_BAGGAGE_KEY_BYTES`] and [`MAX_BAGGAGE_VALUE_BYTES`] for one entry, and
-/// [`MAX_BAGGAGE_BYTES`] for the keys and values of the whole map together.
+/// What the keys mean is the consumer's business; how much they hold is not.
+/// [`MAX_BAGGAGE_KEY_BYTES`] and [`MAX_BAGGAGE_VALUE_BYTES`] bound one entry and
+/// [`MAX_BAGGAGE_BYTES`] the keys and values of the whole map together, so a task stays small
+/// whatever a consumer gives it. A baggage built through this API is held to them, entry by entry
+/// with [`Self::insert`] or whole from a map with [`TryFrom`], which deserialization goes through.
 ///
-/// Entries are held in key order, so the same entries always store the same bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+/// Entries are held in key order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
 pub struct Baggage(BTreeMap<String, String>);
+
+// By hand because the derive's `transparent` cannot be combined with the `try_from` above; a
+// baggage is written as its map, which is what the conversion reads back.
+impl Serialize for Baggage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+/// Holds every entry of `entries` to the limits [`Baggage::insert`] holds an entry to, and the map
+/// to the total. Of several entries past a limit of their own, the first in key order is reported.
+impl TryFrom<BTreeMap<String, String>> for Baggage {
+    type Error = BaggageError;
+
+    fn try_from(entries: BTreeMap<String, String>) -> Result<Self, Self::Error> {
+        let mut bytes = 0;
+        for (key, value) in &entries {
+            Self::check_entry(key, value)?;
+            bytes += key.len() + value.len();
+        }
+        if bytes > MAX_BAGGAGE_BYTES {
+            return Err(BaggageError::TooLarge { bytes });
+        }
+        Ok(Self(entries))
+    }
+}
 
 impl Baggage {
     /// An empty baggage.
     pub const fn new() -> Self {
         Self(BTreeMap::new())
+    }
+
+    /// A baggage of `entries` as they are, held to none of the limits.
+    ///
+    /// For the entries a task already holds: the limits bound what is added to a baggage, and a
+    /// task keeps what it holds whatever limits the entries were added under.
+    pub(crate) const fn from_entries_unchecked(entries: BTreeMap<String, String>) -> Self {
+        Self(entries)
     }
 
     /// Sets `key` to `value`, replacing an earlier entry of `key`.
@@ -71,18 +108,7 @@ impl Baggage {
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<(), BaggageError> {
         let key = key.into();
         let value = value.into();
-        if key.is_empty() {
-            return Err(BaggageError::EmptyKey);
-        }
-        if key.len() > MAX_BAGGAGE_KEY_BYTES {
-            return Err(BaggageError::KeyTooLong { bytes: key.len(), key });
-        }
-        if value.len() > MAX_BAGGAGE_VALUE_BYTES {
-            return Err(BaggageError::ValueTooLong {
-                bytes: value.len(),
-                key,
-            });
-        }
+        Self::check_entry(&key, &value)?;
 
         let replaced_bytes = self.0.get(&key).map_or(0, |earlier| key.len() + earlier.len());
         let bytes = self.byte_len() - replaced_bytes + key.len() + value.len();
@@ -109,12 +135,39 @@ impl Baggage {
         self.0.is_empty()
     }
 
-    /// Copies every entry of `over` into this map, replacing an entry of the same key.
+    /// The entries as the map that holds them.
+    pub(crate) const fn entries(&self) -> &BTreeMap<String, String> {
+        &self.0
+    }
+
+    /// The entries of this baggage with every entry of `over` laid on them, an entry of `over`
+    /// replacing one of the same key.
     ///
-    /// Both maps are within the limits, but their union may not be, so the bound on the total is
-    /// not enforced here: the result is for a reader to look at, never one to store.
-    pub(crate) fn overlay(&mut self, over: &Self) {
-        self.0.extend(over.0.iter().map(|(key, value)| (key.clone(), value.clone())));
+    /// A plain map rather than a baggage: together the two may pass the limits.
+    pub(crate) fn overlay(&self, over: &Self) -> BTreeMap<String, String> {
+        let mut entries = self.0.clone();
+        entries.extend(over.0.iter().map(|(key, value)| (key.clone(), value.clone())));
+        entries
+    }
+
+    /// Refuses an entry past a limit of one entry; the total is the caller's to check.
+    fn check_entry(key: &str, value: &str) -> Result<(), BaggageError> {
+        if key.is_empty() {
+            return Err(BaggageError::EmptyKey);
+        }
+        if key.len() > MAX_BAGGAGE_KEY_BYTES {
+            return Err(BaggageError::KeyTooLong {
+                key: key.to_owned(),
+                bytes: key.len(),
+            });
+        }
+        if value.len() > MAX_BAGGAGE_VALUE_BYTES {
+            return Err(BaggageError::ValueTooLong {
+                key: key.to_owned(),
+                bytes: value.len(),
+            });
+        }
+        Ok(())
     }
 
     fn byte_len(&self) -> usize {
@@ -207,6 +260,60 @@ mod tests {
             .expect("a replacement that shrinks the entry always fits");
     }
 
+    /// A map built from outside the crate passes the checks an entry inserted one at a time does,
+    /// each refused with the limit it passes.
+    #[test]
+    fn deserialized_baggage_refuses_what_insert_refuses() {
+        let over_total = (0..6)
+            .map(|position| format!(r#""{position:0>128}": "{}""#, "v".repeat(256)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cases = [
+            (r#"{"": "v"}"#.to_string(), BaggageError::EmptyKey),
+            (
+                format!(r#"{{"{}": "v"}}"#, "k".repeat(129)),
+                BaggageError::KeyTooLong {
+                    key: "k".repeat(129),
+                    bytes: 129,
+                },
+            ),
+            (
+                format!(r#"{{"k": "{}"}}"#, "v".repeat(257)),
+                BaggageError::ValueTooLong {
+                    key: "k".to_string(),
+                    bytes: 257,
+                },
+            ),
+            (format!("{{{over_total}}}"), BaggageError::TooLarge { bytes: 2304 }),
+        ];
+
+        for (json, expected_error) in cases {
+            let error = serde_json::from_str::<Baggage>(&json).expect_err("the map passes a limit");
+
+            assert!(
+                error.to_string().starts_with(&expected_error.to_string()),
+                "expected {expected_error:?}, got: {error}"
+            );
+        }
+    }
+
+    /// What a baggage serializes to deserializes back to the same entries.
+    #[test]
+    fn baggage_round_trips_through_json() {
+        let mut baggage = Baggage::new();
+        baggage.insert("k", "v").expect("fits");
+        baggage
+            .insert("\u{fc}", two_byte_chars(128))
+            .expect("256 bytes is at the limit");
+
+        let json = serde_json::to_string(&baggage).expect("a baggage serializes");
+
+        assert_eq!(
+            serde_json::from_str::<Baggage>(&json).expect("within the limits"),
+            baggage
+        );
+    }
+
     #[test]
     fn overlay_prefers_the_entries_laid_over() {
         let mut base = Baggage::new();
@@ -215,9 +322,14 @@ mod tests {
         let mut over = Baggage::new();
         over.insert("k", "over").expect("fits");
 
-        base.overlay(&over);
+        let entries = base.overlay(&over);
 
-        assert_eq!(base.get("k"), Some("over"));
-        assert_eq!(base.get("only"), Some("d"));
+        assert_eq!(
+            entries,
+            BTreeMap::from([
+                ("k".to_string(), "over".to_string()),
+                ("only".to_string(), "d".to_string()),
+            ])
+        );
     }
 }
