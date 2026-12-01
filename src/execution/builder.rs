@@ -914,7 +914,7 @@ mod tests {
 
     /// The hook reaches the workers only through `build`, which the stored-state cases skip by
     /// assembling their pool themselves; what a start saves from it is asserted in
-    /// `start_baggage_test`.
+    /// `task_baggage_test`.
     #[tokio::test]
     async fn a_start_baggage_hook_set_on_the_builder_is_asked_by_each_start() -> Result<(), Box<dyn std::error::Error>>
     {

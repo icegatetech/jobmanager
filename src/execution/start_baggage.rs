@@ -74,7 +74,7 @@ impl<'a> StartingTask<'a> {
 
     /// The span the execution this start begins runs in: the INFO-level `execute_task` span of the
     /// `jobmanager` target, a root of its own. It is the current span while the hook runs. Where the
-    /// subscriber's filter leaves it out it is disabled, and carries neither an id nor metadata.
+    /// subscriber's filter leaves it out it is disabled, and carries no id.
     pub const fn execution_span(&self) -> &Span {
         self.execution_span
     }

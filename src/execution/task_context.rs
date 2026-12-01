@@ -91,8 +91,9 @@ impl TaskContext {
         self.job.as_ref()
     }
 
-    /// Adds `key` = `value` to this execution's baggage; saved with the write that ends the
-    /// execution. Calls [`JobHandle::set_baggage`] on [`Self::job`], whose contract this is.
+    /// Sets `key` to `value` in this execution's baggage, replacing an earlier entry of `key` - the
+    /// start hook's included; saved with the write that ends the execution. Calls
+    /// [`JobHandle::set_baggage`] on [`Self::job`], whose contract this is.
     ///
     /// # Errors
     ///
