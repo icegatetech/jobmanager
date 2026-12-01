@@ -23,8 +23,8 @@ use super::common::stored_run::{
 use super::common::waiting::wait_until;
 use super::common::{UnusedJobRegistry, persist_completed_iterations};
 use crate::core::error::Error;
-use crate::core::job::{JobCode, JobStatus};
-use crate::core::task::{TaskCode, TaskCondition, TaskDefinition, TaskStatus};
+use crate::core::job::{JobCode, JobDefinition, JobDefinitionId, JobStatus, TaskLimits};
+use crate::core::task::{DependencyTolerance, TaskCode, TaskCondition, TaskDefinition, TaskRef, TaskRetry, TaskStatus};
 use crate::execution::executor::{TaskOutcome, task_fn};
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::storage::Storage;
@@ -207,6 +207,161 @@ async fn run_reader_reads_a_completed_run_with_its_tasks(
             ],
             "{} {codec:?}",
             harness.provider_name()
+        );
+    }
+
+    Ok(())
+}
+
+/// Reason the dependent task of the case below refuses itself for good with.
+const FINAL_REFUSAL_REASON: &str = "refused for good on purpose";
+
+/// Every getter of a task reads back the value its definition and its run gave it. Each setting
+/// differs from its default and from every other value of its type - two timeouts, two maximum
+/// lifetimes, two budgets, two inputs, a tolerance that allows one thing and not the other - so a
+/// getter answering with the wrong field, a timeout for a maximum lifetime, reads a value the case
+/// never set there.
+///
+/// Checked by breaking it: `TaskRun::timeout` answering with the maximum lifetime fails the case.
+async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("every_setting_job");
+    let tolerance = DependencyTolerance {
+        allows_failed: true,
+        allows_skipped: false,
+    };
+    for codec in CODECS {
+        let state_prefix = build_state_prefix("every-setting", codec);
+        let definition_id = JobDefinitionId::new();
+        let job_def = JobDefinition::new(
+            definition_id,
+            job_code.clone(),
+            vec![
+                (
+                    TaskDefinition::new(TaskCode::new("upstream"), Duration::from_secs(31))
+                        .with_max_lifetime(Duration::from_secs(97))
+                        .with_max_attempts(4)
+                        .with_input(b"upstream input".to_vec()),
+                    task_fn(|_ctx| async { Ok(TaskOutcome::Completed(b"upstream output".to_vec())) }),
+                ),
+                (
+                    TaskDefinition::new(TaskCode::new("downstream"), Duration::from_secs(43))
+                        .with_max_lifetime(Duration::from_secs(149))
+                        .with_max_attempts(6)
+                        .with_input(b"downstream input".to_vec())
+                        .with_dependencies(vec![TaskRef::initial(definition_id, 0)])
+                        .with_dependency_tolerance(tolerance),
+                    task_fn(|ctx| async move {
+                        ctx.job().fail_task(ctx.id(), FINAL_REFUSAL_REASON, TaskRetry::Never)?;
+                        Ok(TaskOutcome::Deferred)
+                    }),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            TaskLimits::default(),
+        )?
+        .with_max_iterations(1)?;
+        let mut manager_env = start_pool(harness, &state_prefix, codec, job_def, Arc::new(NoopMetrics)).await?;
+        manager_env.wait_for_all_jobs_completion(Duration::from_secs(15)).await?;
+        manager_env.stop().await;
+        let reader = build_reader(harness, &state_prefix, Arc::new(NoopMetrics)).await?;
+
+        let run = read_newest_iteration(&reader, &job_code).await?;
+
+        let context = format!("{} {codec:?}", harness.provider_name());
+        assert_eq!(
+            (run.code(), run.iter_num(), run.status()),
+            (&job_code, 1, &JobStatus::Failed),
+            "{context}: a refusal for good nobody survives fails the iteration"
+        );
+        assert!(run.running_at().is_some(), "{context}");
+        assert!(run.completed_at().is_some(), "{context}");
+        let (Some(upstream), Some(downstream)) = (
+            run.tasks().iter().find(|task| task.code().as_str() == "upstream"),
+            run.tasks().iter().find(|task| task.code().as_str() == "downstream"),
+        ) else {
+            return Err(format!("{context}: both planned tasks are stored, read {:?}", run.tasks()).into());
+        };
+        let worker_id = run.updated_by();
+        let now = Utc::now();
+
+        assert_eq!(upstream.status(), &TaskStatus::Completed, "{context}");
+        assert_eq!(upstream.condition(now), TaskCondition::Completed, "{context}");
+        assert_eq!(upstream.attempt(), 1, "{context}");
+        assert_eq!(upstream.max_attempts(), 4, "{context}");
+        assert_eq!(upstream.retry(), TaskRetry::WhileBudgetLasts, "{context}");
+        assert_eq!(upstream.tolerance(), DependencyTolerance::default(), "{context}");
+        assert!(upstream.depends_on().is_empty(), "{context}");
+        assert_eq!(upstream.created_by_worker(), worker_id, "{context}");
+        assert_eq!(upstream.processing_by(), Some(worker_id), "{context}");
+        assert_eq!(upstream.timeout(), TimeDelta::seconds(31), "{context}");
+        assert_eq!(upstream.max_lifetime(), TimeDelta::seconds(97), "{context}");
+        let upstream_started_at = upstream.started_at().ok_or_else(|| format!("{context}: upstream started"))?;
+        assert_eq!(
+            upstream.deadline_at(),
+            Some(upstream_started_at + TimeDelta::seconds(31)),
+            "{context}"
+        );
+        assert_eq!(
+            upstream.lifetime_deadline_at(),
+            Some(upstream_started_at + TimeDelta::seconds(97)),
+            "{context}"
+        );
+        assert!(
+            upstream
+                .completed_at()
+                .is_some_and(|completed_at| completed_at >= upstream_started_at),
+            "{context}"
+        );
+        assert_eq!(upstream.resolution_reason(), "", "{context}");
+        assert_eq!(upstream.input(), b"upstream input", "{context}");
+        assert_eq!(upstream.output(), b"upstream output", "{context}");
+        assert_eq!(
+            upstream.execution_trace_id(),
+            None,
+            "{context}: no layer traced the run"
+        );
+
+        assert_ne!(downstream.id(), upstream.id(), "{context}");
+        assert_eq!(downstream.status(), &TaskStatus::Failed, "{context}");
+        assert_eq!(downstream.condition(now), TaskCondition::FailedForGood, "{context}");
+        assert_eq!(downstream.attempt(), 1, "{context}");
+        assert_eq!(downstream.max_attempts(), 6, "{context}");
+        assert_eq!(downstream.retry(), TaskRetry::Never, "{context}");
+        assert_eq!(downstream.tolerance(), tolerance, "{context}");
+        assert_eq!(downstream.depends_on(), [upstream.id()], "{context}");
+        assert_eq!(downstream.created_by_worker(), worker_id, "{context}");
+        assert_eq!(downstream.processing_by(), Some(worker_id), "{context}");
+        assert_eq!(downstream.timeout(), TimeDelta::seconds(43), "{context}");
+        assert_eq!(downstream.max_lifetime(), TimeDelta::seconds(149), "{context}");
+        let downstream_started_at = downstream
+            .started_at()
+            .ok_or_else(|| format!("{context}: downstream started"))?;
+        assert_eq!(
+            downstream.deadline_at(),
+            Some(downstream_started_at + TimeDelta::seconds(43)),
+            "{context}"
+        );
+        assert_eq!(
+            downstream.lifetime_deadline_at(),
+            Some(downstream_started_at + TimeDelta::seconds(149)),
+            "{context}"
+        );
+        assert!(
+            downstream
+                .completed_at()
+                .is_some_and(|completed_at| completed_at >= downstream_started_at),
+            "{context}"
+        );
+        assert_eq!(downstream.resolution_reason(), FINAL_REFUSAL_REASON, "{context}");
+        assert_eq!(downstream.input(), b"downstream input", "{context}");
+        assert!(downstream.output().is_empty(), "{context}");
+        assert_eq!(
+            downstream.execution_trace_id(),
+            None,
+            "{context}: no layer traced the run"
         );
     }
 
@@ -398,6 +553,96 @@ async fn run_read_of_an_iteration_cleaned_up_after_listing_is_none(
     Ok(())
 }
 
+/// A prefix holding no state lists no job, and a job holding no state lists no iteration - even one
+/// whose code begins the code of a job that has state, since a job's prefix ends where its own code
+/// does. Empty is the answer there, not an error.
+async fn run_listing_a_prefix_or_a_job_without_state_is_empty(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cancel_token = CancellationToken::new();
+    // Written first: the store the prefixes below share is created by its first writer, and a
+    // reader creates none.
+    let writer = build_state_writer(harness, "one-job", JobStateCodecKind::Json).await?;
+    persist_completed_iterations(writer.as_ref(), &JobCode::new("job_a"), [1]).await?;
+    let empty_reader = build_reader(harness, "nothing-stored", Arc::new(NoopMetrics)).await?;
+    let reader = build_reader(harness, "one-job", Arc::new(NoopMetrics)).await?;
+    assert_eq!(
+        collect_iter_nums(&reader.list_iterations(&JobCode::new("job_a"), &cancel_token).await?),
+        vec![1],
+        "{}: the job that has state lists it",
+        harness.provider_name()
+    );
+
+    let job_listings = empty_reader.list_jobs(&cancel_token).await?;
+    let iterations = reader.list_iterations(&JobCode::new("job"), &cancel_token).await?;
+
+    assert!(
+        job_listings.is_empty(),
+        "{}: got {job_listings:?}",
+        harness.provider_name()
+    );
+    assert!(iterations.is_empty(), "{}: got {iterations:?}", harness.provider_name());
+    Ok(())
+}
+
+/// An iteration both codecs stored is two objects, so both listings name it once for each, and
+/// each reads back by its own codec.
+async fn run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("job_a");
+    let state_prefix = "both-codecs";
+    let cancel_token = CancellationToken::new();
+    for codec in CODECS {
+        let writer = build_state_writer(harness, state_prefix, codec).await?;
+        persist_completed_iterations(writer.as_ref(), &job_code, [1]).await?;
+    }
+    let keys = harness.read_state_keys(&format!("{state_prefix}/{job_code}/")).await?;
+    assert_eq!(
+        keys.len(),
+        2,
+        "{}: both codecs stored the iteration, found {keys:?}",
+        harness.provider_name()
+    );
+    let reader = build_reader(harness, state_prefix, Arc::new(NoopMetrics)).await?;
+
+    let job_listings = reader.list_jobs(&cancel_token).await?;
+    let iterations = reader.list_iterations(&job_code, &cancel_token).await?;
+
+    let [job_listing] = job_listings.as_slice() else {
+        return Err(format!(
+            "{}: one job has state, listed {job_listings:?}",
+            harness.provider_name()
+        )
+        .into());
+    };
+    assert_eq!(job_listing.code(), &job_code, "{}", harness.provider_name());
+    for listed in [job_listing.iterations(), iterations.as_slice()] {
+        let mut codecs_of_iteration_1 = listed
+            .iter()
+            .filter(|iteration| iteration.iter_num() == 1)
+            .map(IterationListing::codec)
+            .collect::<Vec<_>>();
+        // The two share an iteration number, so the order they come in is no contract.
+        codecs_of_iteration_1.sort_by_key(|codec| *codec == JobStateCodecKind::Json);
+        assert_eq!(listed.len(), 2, "{}: got {listed:?}", harness.provider_name());
+        assert_eq!(
+            codecs_of_iteration_1,
+            vec![JobStateCodecKind::Cbor, JobStateCodecKind::Json],
+            "{}",
+            harness.provider_name()
+        );
+    }
+    for iteration in &iterations {
+        let run = reader
+            .read_iteration(&job_code, iteration, &cancel_token)
+            .await?
+            .ok_or_else(|| format!("{}: a listed iteration is stored", harness.provider_name()))?;
+        assert_eq!(run.iter_num(), 1, "{} {:?}", harness.provider_name(), iteration.codec());
+    }
+    Ok(())
+}
+
 /// Objects under the prefix that are not state objects - a stray file beside the jobs, one inside a
 /// job's prefix, a state name whose number does not parse, a state object nested below a job's
 /// prefix - are skipped by both listings, and none of them fails a listing.
@@ -463,8 +708,9 @@ async fn run_reader_refuses_a_missing_bucket_and_creates_none(
         harness.provider_name()
     );
 
-    // Taken as text at once: the boxed error is not `Send`, and the case awaits again below.
-    let Some(error) = harness
+    // Taken apart at once: the boxed error is not `Send`, and the case awaits again below. What is
+    // kept of it is its text and, for an error of this crate, its variant and retryability.
+    let Some((error, is_other_and_is_retryable)) = harness
         .build_reader(
             &ProviderStorageRequest::new(
                 "absent",
@@ -476,7 +722,12 @@ async fn run_reader_refuses_a_missing_bucket_and_creates_none(
         )
         .await
         .err()
-        .map(|error| error.to_string())
+        .map(|error| {
+            let is_other_and_is_retryable = error
+                .downcast_ref::<Error>()
+                .map(|error| (matches!(error, Error::Other(_)), error.is_retryable()));
+            (error.to_string(), is_other_and_is_retryable)
+        })
     else {
         return Err(format!(
             "{}: a reader was built over a missing container",
@@ -485,6 +736,15 @@ async fn run_reader_refuses_a_missing_bucket_and_creates_none(
         .into());
     };
 
+    let Some((is_other, is_retryable)) = is_other_and_is_retryable else {
+        return Err(format!(
+            "{}: the refusal must be a jobmanager::Error, got: {error}",
+            harness.provider_name()
+        )
+        .into());
+    };
+    assert!(is_other, "{}: got: {error}", harness.provider_name());
+    assert!(!is_retryable, "{}: got: {error}", harness.provider_name());
     assert!(
         error.contains(ABSENT_CONTAINER_NAME),
         "{}: the error must name the container, got: {error}",
@@ -554,9 +814,11 @@ async fn run_reader_never_writes(harness: &dyn ProviderHarness) -> Result<(), Bo
 #[cfg(feature = "storage-s3")]
 mod on_s3 {
     use super::{
-        run_listing_skips_keys_that_are_not_state_objects, run_read_of_an_iteration_cleaned_up_after_listing_is_none,
-        run_reader_lists_a_jobs_iterations_newest_first, run_reader_lists_every_job_with_its_iterations,
-        run_reader_never_writes, run_reader_reads_a_completed_run_with_its_tasks,
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each,
+        run_listing_a_prefix_or_a_job_without_state_is_empty, run_listing_skips_keys_that_are_not_state_objects,
+        run_read_of_an_iteration_cleaned_up_after_listing_is_none, run_reader_lists_a_jobs_iterations_newest_first,
+        run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
+        run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
         run_reader_reports_an_expired_lease,
     };
@@ -578,6 +840,25 @@ mod on_s3 {
     async fn reader_reads_a_completed_run_with_its_tasks_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_reader_reads_a_completed_run_with_its_tasks(&S3ProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_reads_back_every_setting_a_task_was_defined_with_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_reader_reads_back_every_setting_a_task_was_defined_with(&S3ProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_prefix_or_a_job_without_state_is_empty_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_prefix_or_a_job_without_state_is_empty(&S3ProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn an_iteration_stored_by_both_codecs_is_listed_once_for_each_on_s3() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&S3ProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -620,9 +901,11 @@ mod on_s3 {
 #[cfg(feature = "storage-azure")]
 mod on_azure {
     use super::{
-        run_listing_skips_keys_that_are_not_state_objects, run_read_of_an_iteration_cleaned_up_after_listing_is_none,
-        run_reader_lists_a_jobs_iterations_newest_first, run_reader_lists_every_job_with_its_iterations,
-        run_reader_never_writes, run_reader_reads_a_completed_run_with_its_tasks,
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each,
+        run_listing_a_prefix_or_a_job_without_state_is_empty, run_listing_skips_keys_that_are_not_state_objects,
+        run_read_of_an_iteration_cleaned_up_after_listing_is_none, run_reader_lists_a_jobs_iterations_newest_first,
+        run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
+        run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
         run_reader_reports_an_expired_lease,
     };
@@ -644,6 +927,26 @@ mod on_azure {
     async fn reader_reads_a_completed_run_with_its_tasks_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_reader_reads_a_completed_run_with_its_tasks(&AzureProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_reads_back_every_setting_a_task_was_defined_with_on_azure() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_reader_reads_back_every_setting_a_task_was_defined_with(&AzureProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_prefix_or_a_job_without_state_is_empty_on_azure() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_prefix_or_a_job_without_state_is_empty(&AzureProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn an_iteration_stored_by_both_codecs_is_listed_once_for_each_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&AzureProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -687,9 +990,11 @@ mod on_azure {
 #[cfg(feature = "storage-gcs")]
 mod on_gcs {
     use super::{
-        run_listing_skips_keys_that_are_not_state_objects, run_read_of_an_iteration_cleaned_up_after_listing_is_none,
-        run_reader_lists_a_jobs_iterations_newest_first, run_reader_lists_every_job_with_its_iterations,
-        run_reader_never_writes, run_reader_reads_a_completed_run_with_its_tasks,
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each,
+        run_listing_a_prefix_or_a_job_without_state_is_empty, run_listing_skips_keys_that_are_not_state_objects,
+        run_read_of_an_iteration_cleaned_up_after_listing_is_none, run_reader_lists_a_jobs_iterations_newest_first,
+        run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
+        run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
         run_reader_reports_an_expired_lease,
     };
@@ -711,6 +1016,26 @@ mod on_gcs {
     async fn reader_reads_a_completed_run_with_its_tasks_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_reader_reads_a_completed_run_with_its_tasks(&GcsProviderHarness::start().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_reads_back_every_setting_a_task_was_defined_with_on_gcs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_reader_reads_back_every_setting_a_task_was_defined_with(&GcsProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_prefix_or_a_job_without_state_is_empty_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_prefix_or_a_job_without_state_is_empty(&GcsProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn an_iteration_stored_by_both_codecs_is_listed_once_for_each_on_gcs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&GcsProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

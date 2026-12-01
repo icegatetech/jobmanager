@@ -804,6 +804,48 @@ mod tests {
         );
     }
 
+    /// A listing whose token is already cancelled sends no request, and ends as a cancellation
+    /// rather than as a refusal of the store.
+    ///
+    /// Checked by breaking it: reporting `StorageError::Cancelled` as `Error::Other` in
+    /// `translate_storage_error` fails the variant.
+    #[tokio::test]
+    async fn a_listing_with_a_cancelled_token_ends_as_cancelled_without_a_request() {
+        let script = Script::with_listing_answers(vec![Ok(build_page(ITERATION_1_KEY, None))]);
+        let reader = build_reader_over(&script);
+        let cancel_token = CancellationToken::new();
+        cancel_token.cancel();
+
+        let error = reader
+            .list_jobs(&cancel_token)
+            .await
+            .expect_err("a cancelled listing must not list");
+
+        assert!(matches!(error, Error::Cancelled), "got: {error:?}");
+        assert!(!error.is_retryable());
+        assert!(script.requested_cursors.lock().is_empty());
+    }
+
+    /// A read the backend abandoned because its token was cancelled ends as a cancellation, whether
+    /// the backend or the repetition around it noticed first.
+    ///
+    /// Checked by the break the case above names.
+    #[tokio::test]
+    async fn a_read_whose_token_is_cancelled_ends_as_cancelled() {
+        let script = Script::with_read_answers(vec![Err(StorageError::Cancelled)]);
+        let reader = build_reader_over(&script);
+        let cancel_token = CancellationToken::new();
+        cancel_token.cancel();
+
+        let error = reader
+            .read_iteration(&JobCode::new("job"), &build_iteration_1(), &cancel_token)
+            .await
+            .expect_err("a cancelled read must not read");
+
+        assert!(matches!(error, Error::Cancelled), "got: {error:?}");
+        assert!(!error.is_retryable());
+    }
+
     /// A page the store refused with a status it clears on its own is asked for again, and only
     /// that page: the cursor of the second page is what the repetition carries.
     ///
