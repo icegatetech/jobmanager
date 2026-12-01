@@ -164,7 +164,7 @@ repeats.
 | `storage-azure` | no      | `.azure(config)`, `JobStateReader::azure` and the `azure_storage_blob` / `azure_core` dependencies                                                                                   |
 | `storage-gcs`   | no      | `.gcs(config)`, `JobStateReader::gcs` and the `google-cloud-auth` / `reqwest` / `http` dependencies                                                                                  |
 | `metrics-otel`  | no      | `OtelMetrics`, the `MetricsSink` implementation over OpenTelemetry, and the `opentelemetry` dependency                                                                               |
-| `trace-otel`    | no      | the trace id each task start records from a `tracing-opentelemetry` layer, which `TaskRun::execution_trace_id` reads, and the `opentelemetry` / `tracing-opentelemetry` dependencies |
+| `trace-otel`    | no      | the trace id each task start records from your `tracing-opentelemetry` layer (see [Observability](#observability)), and the `opentelemetry` / `tracing-opentelemetry` dependencies   |
 
 At least one storage backend feature must be selected — `storage-s3`, `storage-azure` or
 `storage-gcs` — and a selection with none fails to compile with a message saying so. `.in_memory()`
@@ -184,6 +184,17 @@ the `metrics-otel` feature is only useful to a consumer that already depends on 
 
 Without that feature, and without `trace-otel`, the `opentelemetry` dependency is absent from your
 tree while every measurement still reaches a sink of your own.
+
+With `trace-otel`, each task start records the trace id of the span its execution runs in, read
+back by `TaskRun::execution_trace_id`. The trace comes from your own `tracing-opentelemetry` layer,
+so two things are yours to get right, and getting either wrong records nothing without any error:
+
+- the layer is of the `tracing-opentelemetry` release line jobmanager's [`Cargo.toml`](Cargo.toml)
+  depends on, and its tracer of the `opentelemetry` line that release is built on;
+- your filter lets through the INFO-level `execute_task` span of the `jobmanager` target.
+
+What the id names, and every case where it is absent, is documented on
+`TaskRun::execution_trace_id`.
 
 ## Status
 
