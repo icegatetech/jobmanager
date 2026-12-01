@@ -16,6 +16,8 @@ pub mod counting_metrics;
 #[cfg(feature = "storage-gcs")]
 pub mod gcs_container;
 pub mod manager_env;
+#[cfg(feature = "trace-otel")]
+pub mod opentelemetry_layer;
 pub mod provider_harness;
 #[cfg(feature = "storage-s3")]
 pub mod s3_container;

@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 use super::common::counting_metrics::CountingMetrics;
 use super::common::manager_env::ManagerEnv;
+#[cfg(feature = "trace-otel")]
+use super::common::opentelemetry_layer::install_opentelemetry_layer;
 use super::common::provider_harness::{ProviderHarness, ProviderStorageRequest};
 use super::common::storage_wrapper::{ContendedSave, ContendingStorage, IterationSettlingStorage};
 use super::common::waiting::{
@@ -339,6 +341,63 @@ async fn run_running_a_single_task_job_once_costs_four_requests(
         metrics.storage_operations("PUT", "OK"),
         3,
         "creating the job, starting its task and finishing it are the only writes a single run makes"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        1,
+        "the empty store is the only state that costs a listing"
+    );
+    assert_eq!(
+        requests, 4,
+        "and nothing else is billed: no read, no rejected write, no failed request"
+    );
+    Ok(())
+}
+
+/// Run quota of the single-task run above, with an OpenTelemetry layer over the pool's spans: the
+/// same four requests it costs without one. The trace id of the execution travels in the write that
+/// starts the task, so recording it costs no request of its own; the trace id the stored task
+/// carries is what proves one was recorded at all.
+///
+/// Checked by recording the trace id in a save of its own after the start: a second write of the
+/// started task, and the `PUT`s go from three to four.
+#[cfg(feature = "trace-otel")]
+async fn run_running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _opentelemetry_layer = install_opentelemetry_layer();
+    let metrics = Arc::new(CountingMetrics::default());
+    let job_code = JobCode::new("traced_single_run_job");
+    let job_def =
+        build_job_definition(&job_code, task_fn(|_ctx| async { Ok(TaskOutcome::empty()) }))?.with_max_iterations(1)?;
+    let probe = build_state_probe(harness, "traced-single-run", &job_def).await?;
+    let env = start_pool(harness, "traced-single-run", 1, job_def, &metrics).await?;
+
+    env.wait_for_all_jobs_completion(CONDITION_TIMEOUT).await?;
+    let requests = measure_settled_requests(
+        || metrics.storage_operations_total(),
+        "the pool has stopped polling the job whose iteration budget is spent",
+    )
+    .await?;
+
+    let stored_job = probe.get_job(&job_code, &CancellationToken::new()).await?;
+    assert_eq!(
+        stored_job.status(),
+        &JobStatus::Completed,
+        "the budget is only about a run that reached the end of its iteration"
+    );
+    let stored_task = stored_job
+        .tasks_as_iter()
+        .next()
+        .ok_or("the stored iteration must hold its task")?;
+    assert!(
+        stored_task.execution_trace_id().is_some(),
+        "the budget is only about a run whose execution recorded a trace"
+    );
+    assert_eq!(
+        metrics.storage_operations("PUT", "OK"),
+        3,
+        "creating the job, starting its task and finishing it are the only writes a traced run makes"
     );
     assert_eq!(
         metrics.storage_operations("LIST", "OK"),
@@ -1385,6 +1444,8 @@ async fn run_reading_a_listed_iteration_costs_one_listing_and_one_get(
 /// holds - and the break that was used to check it - is written once on the body it runs.
 #[cfg(feature = "storage-s3")]
 mod on_s3 {
+    #[cfg(feature = "trace-otel")]
+    use super::run_running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests;
     use super::{
         run_a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing,
         run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store,
@@ -1431,6 +1492,17 @@ mod on_s3 {
     async fn running_a_single_task_job_once_costs_four_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_running_a_single_task_job_once_costs_four_requests(&S3ProviderHarness::start().await?).await
+    }
+
+    #[cfg(feature = "trace-otel")]
+    #[tokio::test]
+    async fn running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests_on_s3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_running_a_single_task_job_once_with_an_opentelemetry_layer_costs_four_requests(
+            &S3ProviderHarness::start().await?,
+        )
+        .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

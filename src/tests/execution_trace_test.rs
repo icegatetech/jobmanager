@@ -1,9 +1,5 @@
 //! The trace id each execution records on its task, read back through the reader of the stored
 //! state, once per codec.
-//!
-//! A case that installs an OpenTelemetry layer installs it as the default of its own thread and runs
-//! on a current-thread runtime, the one flavor whose tasks - the pool's included - all run on that
-//! thread: the global subscriber is shared by every case and can be set only once.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +9,8 @@ use parking_lot::Mutex;
 #[cfg(feature = "trace-otel")]
 use tokio::sync::Notify;
 
+#[cfg(feature = "trace-otel")]
+use super::common::opentelemetry_layer::install_opentelemetry_layer;
 use super::common::provider_harness::ProviderHarness;
 use super::common::stored_run::{
     CODECS, build_job_definition, build_reader, build_state_prefix, read_newest_iteration, start_pool,
@@ -37,22 +35,6 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(15);
 /// OpenTelemetry layer saw it.
 #[cfg(feature = "trace-otel")]
 const INVALID_TRACE_ID: &str = "00000000000000000000000000000000";
-
-/// Installs a `tracing-opentelemetry` layer over an SDK tracer as the default of the calling thread,
-/// for as long as the guard lives. The tracer exports nothing: the trace ids it hands out are all a
-/// case reads.
-#[cfg(feature = "trace-otel")]
-fn install_opentelemetry_layer() -> tracing::subscriber::DefaultGuard {
-    use opentelemetry::trace::TracerProvider as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let tracer = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .build()
-        .tracer("execution_trace_test");
-    tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
-    )
-}
 
 /// Trace id of the span the caller runs in, as the OpenTelemetry layer names it - read by an
 /// executor, which runs in the span of its own execution.
