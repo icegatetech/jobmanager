@@ -187,7 +187,7 @@ tree while every measurement still reaches a sink of your own.
 
 ## Status
 
-Version 0.1.0. The crate is extracted from a production system and is used there, but the public
+Version 0.2.0. The crate is extracted from a production system and is used there, but the public
 API is not yet stable and it is not published to crates.io. Depend on it by git revision:
 
 ```toml
