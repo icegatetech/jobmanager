@@ -48,6 +48,13 @@ use crate::storage::{StorageError, StorageResult};
 ///   repetition cleared. Nothing else is repeated: a call that meets no failure costs exactly the
 ///   requests its own documentation names.
 ///
+/// That policy is the one the configuration names, and its default is sized for a worker in the
+/// background: against a store that keeps refusing, one call lasts every attempt the policy allows,
+/// each up to the request timeout, plus the backoff delays between them, each capped at the last of
+/// them. A caller answering a person - a console page - gives the reader's configuration a short
+/// [`RetrierConfig`](crate::RetrierConfig), or cancels the token it passed once a deadline of its
+/// own passes.
+///
 /// What it reads is a snapshot: workers go on writing, and cleanup goes on deleting old iterations,
 /// so an iteration a listing named may have moved on, or be gone, by the time it is read.
 pub struct JobStateReader {
