@@ -968,8 +968,6 @@ impl Task {
     /// take over. A terminal refusal is reported before the lifetime: the refusal settled the task
     /// when it was recorded, while the lifetime runs out afterwards whatever ended the task, and
     /// answering it first would turn every refusal of a closed iteration into a lifetime overrun.
-    // Read by the job state reader's view of a task; until that reader lands only the tests call it.
-    #[allow(dead_code)]
     pub(crate) fn condition(&self, now: DateTime<Utc>) -> TaskCondition {
         match self.status {
             TaskStatus::Todo | TaskStatus::Blocked => TaskCondition::Waiting,

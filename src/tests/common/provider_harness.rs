@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use crate::execution::builder::JobsManagerBuilder;
 use crate::infra::metrics::MetricsSink;
 use crate::storage::backend::Backend;
+use crate::storage::reader::JobStateReader;
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, Storage};
 
@@ -27,6 +28,7 @@ pub struct ProviderStorageRequest {
     codec: JobStateCodecKind,
     list_page_size: Option<i32>,
     request_timeout: Option<Duration>,
+    container_name: Option<String>,
     registry: Arc<dyn JobDefinitionRegistry>,
     metrics: Arc<dyn MetricsSink>,
 }
@@ -45,6 +47,7 @@ impl ProviderStorageRequest {
             codec,
             list_page_size: None,
             request_timeout: None,
+            container_name: None,
             registry,
             metrics,
         }
@@ -63,6 +66,19 @@ impl ProviderStorageRequest {
     pub const fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = Some(request_timeout);
         self
+    }
+
+    /// Asks for a container other than the harness's own, which is what a case about one that is
+    /// not there needs.
+    #[must_use]
+    pub fn with_container_name(mut self, container_name: impl Into<String>) -> Self {
+        self.container_name = Some(container_name.into());
+        self
+    }
+
+    /// Container the request names, the harness's own unless the case asked for another.
+    fn container_name(&self) -> &str {
+        self.container_name.as_deref().unwrap_or(PERIMETER_CONTAINER_NAME)
     }
 }
 
@@ -98,6 +114,28 @@ pub trait ProviderHarness: Send + Sync {
     /// Bytes of the object stored under `key`, read by a client of the test itself rather than by
     /// the backend under test.
     async fn read_state_object(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
+
+    /// The reader of the stored state over the container `request` names, built the way the public
+    /// constructor of this provider builds one, with every request it makes reported to the
+    /// request's metrics.
+    async fn build_reader(
+        &self,
+        request: &ProviderStorageRequest,
+    ) -> Result<JobStateReader, Box<dyn std::error::Error>>;
+
+    /// Stores `body` under `key` through a client of the test itself, so a case can put an object
+    /// beside the state that no backend would write.
+    async fn write_state_object(&self, key: &str, body: Vec<u8>) -> Result<(), Box<dyn std::error::Error>>;
+
+    /// Deletes the object under `key` through a client of the test itself, the way cleanup would
+    /// remove it under a reader.
+    async fn delete_state_object(&self, key: &str) -> Result<(), Box<dyn std::error::Error>>;
+
+    /// Whether the container `container_name` is there, asked by a client of the test itself.
+    ///
+    /// Only the provider's "not found" reads as `false`; every other refusal is an error, so a store
+    /// that answered `500` cannot pass for one that holds no such container.
+    async fn has_container(&self, container_name: &str) -> Result<bool, Box<dyn std::error::Error>>;
 }
 
 #[cfg(feature = "storage-s3")]
@@ -110,6 +148,7 @@ mod s3 {
     use crate::execution::builder::JobsManagerBuilder;
     use crate::storage::Storage;
     use crate::storage::backend::Backend;
+    use crate::storage::reader::JobStateReader;
     use crate::storage::s3::{S3Backend, S3Config};
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::s3_container::S3TestContainer;
@@ -139,8 +178,11 @@ mod s3 {
 
         /// Configuration of the backend under test, shared by everything the harness builds from
         /// a request.
-        fn build_perimeter_config(&self, request: &ProviderStorageRequest) -> Result<S3Config, crate::Error> {
-            let mut config = S3Config::new(PERIMETER_CONTAINER_NAME, PERIMETER_REGION)
+        fn build_perimeter_config(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<S3Config, crate::core::error::Error> {
+            let mut config = S3Config::new(request.container_name(), PERIMETER_REGION)
                 .with_endpoint(self.container.endpoint())
                 .with_static_credentials(self.container.username(), self.container.password(), None)
                 .with_state_prefix(&request.state_prefix)
@@ -242,6 +284,50 @@ mod s3 {
 
             Ok(object.body.collect().await?.into_bytes().to_vec())
         }
+
+        async fn build_reader(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<JobStateReader, Box<dyn std::error::Error>> {
+            let config = self.build_perimeter_config(request)?;
+
+            Ok(JobStateReader::from_s3_config(config, Arc::clone(&request.metrics)).await?)
+        }
+
+        async fn write_state_object(&self, key: &str, body: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+            self.probe
+                .put_object()
+                .bucket(PERIMETER_CONTAINER_NAME)
+                .key(key)
+                .body(aws_sdk_s3::primitives::ByteStream::from(body))
+                .send()
+                .await?;
+
+            Ok(())
+        }
+
+        async fn delete_state_object(&self, key: &str) -> Result<(), Box<dyn std::error::Error>> {
+            self.probe
+                .delete_object()
+                .bucket(PERIMETER_CONTAINER_NAME)
+                .key(key)
+                .send()
+                .await?;
+
+            Ok(())
+        }
+
+        async fn has_container(&self, container_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+            match self.probe.head_bucket().bucket(container_name).send().await {
+                Ok(_) => Ok(true),
+                Err(aws_sdk_s3::error::SdkError::ServiceError(service_error))
+                    if service_error.raw().status().as_u16() == 404 =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(Box::new(e)),
+            }
+        }
     }
 }
 
@@ -250,6 +336,7 @@ mod azure {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use azure_core::http::RequestContent;
     use azure_storage_blob::{BlobContainerClient, models::BlobContainerClientListBlobsOptions};
     use futures_util::TryStreamExt;
 
@@ -258,6 +345,7 @@ mod azure {
     use crate::storage::Storage;
     use crate::storage::azure::{AzureBackend, AzureConfig};
     use crate::storage::backend::Backend;
+    use crate::storage::reader::JobStateReader;
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::azure_container::AzureTestContainer;
 
@@ -286,12 +374,15 @@ mod azure {
 
         /// Configuration of the backend under test, shared by everything the harness builds from
         /// a request.
-        fn build_perimeter_config(&self, request: &ProviderStorageRequest) -> Result<AzureConfig, crate::Error> {
+        fn build_perimeter_config(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<AzureConfig, crate::core::error::Error> {
             let mut config = AzureConfig::new(
                 self.container.endpoint(),
                 AzureTestContainer::account(),
                 AzureTestContainer::account_key(),
-                PERIMETER_CONTAINER_NAME,
+                request.container_name(),
             )
             .with_state_prefix(&request.state_prefix)
             .with_job_state_codec(request.codec);
@@ -370,6 +461,35 @@ mod azure {
 
             Ok(downloaded.body.collect().await?.to_vec())
         }
+
+        async fn build_reader(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<JobStateReader, Box<dyn std::error::Error>> {
+            let config = self.build_perimeter_config(request)?;
+
+            Ok(JobStateReader::from_azure_config(config, Arc::clone(&request.metrics)).await?)
+        }
+
+        async fn write_state_object(&self, key: &str, body: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+            self.probe.blob_client(key).upload(RequestContent::from(body), None).await?;
+
+            Ok(())
+        }
+
+        async fn delete_state_object(&self, key: &str) -> Result<(), Box<dyn std::error::Error>> {
+            self.probe.blob_client(key).delete(None).await?;
+
+            Ok(())
+        }
+
+        async fn has_container(&self, container_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+            // Bound before the request: the error the build can fail with is not `Send`, so it must
+            // not be alive across the await.
+            let container_client = self.container.build_container_client(container_name)?;
+
+            Ok(container_client.exists().await?)
+        }
     }
 }
 
@@ -385,6 +505,7 @@ mod gcs {
     use crate::storage::Storage;
     use crate::storage::backend::Backend;
     use crate::storage::gcs::{GcsBackend, GcsConfig};
+    use crate::storage::reader::JobStateReader;
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::gcs_container::GcsTestContainer;
 
@@ -416,8 +537,16 @@ mod gcs {
 
         /// Configuration of the backend under test, shared by everything the harness builds from
         /// a request.
-        fn build_request_config(&self, request: &ProviderStorageRequest) -> Result<GcsConfig, crate::Error> {
-            let mut config = build_perimeter_config(self.container.endpoint(), &request.state_prefix, request.codec);
+        fn build_request_config(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<GcsConfig, crate::core::error::Error> {
+            let mut config = build_perimeter_config(
+                self.container.endpoint(),
+                request.container_name(),
+                &request.state_prefix,
+                request.codec,
+            );
             if let Some(list_page_size) = request.list_page_size {
                 config = config.with_list_page_size(list_page_size)?;
             }
@@ -449,8 +578,13 @@ mod gcs {
 
     /// Configuration of the backend under test: anonymous, because the emulator serves no
     /// credentials, and with the project a bucket is created under.
-    fn build_perimeter_config(endpoint: &str, state_prefix: &str, codec: JobStateCodecKind) -> GcsConfig {
-        GcsConfig::new(endpoint, PERIMETER_CONTAINER_NAME)
+    fn build_perimeter_config(
+        endpoint: &str,
+        bucket_name: &str,
+        state_prefix: &str,
+        codec: JobStateCodecKind,
+    ) -> GcsConfig {
+        GcsConfig::new(endpoint, bucket_name)
             .with_anonymous_access()
             .with_project_id(PERIMETER_PROJECT_ID)
             .with_state_prefix(state_prefix)
@@ -489,6 +623,7 @@ mod gcs {
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
             builder.gcs(build_perimeter_config(
                 self.container.endpoint(),
+                PERIMETER_CONTAINER_NAME,
                 state_prefix,
                 JobStateCodecKind::Json,
             ))
@@ -532,6 +667,55 @@ mod gcs {
             );
 
             Ok(self.probe.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+        }
+
+        async fn build_reader(
+            &self,
+            request: &ProviderStorageRequest,
+        ) -> Result<JobStateReader, Box<dyn std::error::Error>> {
+            let config = self.build_request_config(request)?;
+
+            Ok(JobStateReader::from_gcs_config(config, Arc::clone(&request.metrics)).await?)
+        }
+
+        async fn write_state_object(&self, key: &str, body: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+            let url = format!(
+                "{}/upload/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o?uploadType=media&name={}",
+                self.container.endpoint(),
+                key.replace('/', "%2F")
+            );
+
+            self.probe.post(url).body(body).send().await?.error_for_status()?;
+            Ok(())
+        }
+
+        async fn delete_state_object(&self, key: &str) -> Result<(), Box<dyn std::error::Error>> {
+            let url = format!(
+                "{}/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o/{}",
+                self.container.endpoint(),
+                key.replace('/', "%2F")
+            );
+
+            self.probe.delete(url).send().await?.error_for_status()?;
+            Ok(())
+        }
+
+        async fn has_container(&self, container_name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+            let response = self
+                .probe
+                .get(format!("{}/storage/v1/b/{container_name}", self.container.endpoint()))
+                .send()
+                .await?;
+            let status = response.status();
+
+            if status.is_success() {
+                return Ok(true);
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(false);
+            }
+
+            Err(format!("the emulator answered {status} when asked about bucket {container_name}").into())
         }
     }
 }

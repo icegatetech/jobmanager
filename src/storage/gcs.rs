@@ -180,8 +180,9 @@ impl GcsConfig {
         self
     }
 
-    /// Objects one cleanup `LIST` asks for. Defaults to 1000, which is the maximum a single listing
-    /// response carries; lower it only to bound the size of a single response.
+    /// Objects one `LIST` of cleanup or of a [`JobStateReader`](crate::JobStateReader) asks for.
+    /// Defaults to 1000, which is the maximum a single listing response carries; lower it only to
+    /// bound the size of a single response.
     ///
     /// # Errors
     ///
@@ -205,6 +206,10 @@ impl GcsConfig {
     pub const fn with_container_creation(mut self, is_container_creation_allowed: bool) -> Self {
         self.is_container_creation_allowed = is_container_creation_allowed;
         self
+    }
+
+    pub(crate) fn into_state_prefix(self) -> String {
+        self.state_prefix
     }
 
     /// What this configuration says about a bucket that is not there.
@@ -245,16 +250,12 @@ pub(crate) struct GcsBackend {
 impl GcsBackend {
     /// Connects to `config.endpoint`, makes sure `config.bucket_name` is reachable - creating it
     /// when it is missing and `config.is_container_creation_allowed` allows it - and hands out the
-    /// storage built over the bucket.
+    /// backend over the bucket, every request it sends reported to `metrics`.
     ///
     /// The check and the creation are retried per `config.retrier_config`; a persistent failure
     /// (including one from a concurrent creator returning a non-409 status, and a missing bucket the
     /// configuration forbids creating) is returned as [`Error::Other`](crate::Error::Other).
-    pub(crate) async fn build(
-        config: GcsConfig,
-        registry: Arc<dyn JobDefinitionRegistry>,
-        metrics: Arc<dyn MetricsSink>,
-    ) -> Result<ObjectStorage<Self>, Error> {
+    pub(crate) async fn connect(config: &GcsConfig, metrics: Arc<dyn MetricsSink>) -> Result<Self, Error> {
         info!("Starting jobmanager with gcs storage {}", config.endpoint);
 
         let missing_bucket_policy = config.build_missing_bucket_policy()?;
@@ -263,32 +264,40 @@ impl GcsBackend {
             config.bucket_name.clone(),
             build_credentials(&config.credentials_source)?,
         )?;
-        let retrier = Retrier::new(config.retrier_config.clone());
 
         Self::reach_bucket(
             &client,
             &config.bucket_name,
             &missing_bucket_policy,
             config.request_timeout,
-            &retrier,
+            &Retrier::new(config.retrier_config.clone()),
         )
         .await?;
 
-        let codec = config.job_state_codec.build();
-        let state_object_keys = JobPaths::new(config.state_prefix, codec.as_ref());
+        Ok(Self {
+            client,
+            content_type: config.job_state_codec.codec().content_type(),
+            metrics,
+            list_page_size: config.list_page_size,
+            request_timeout: config.request_timeout,
+        })
+    }
+
+    /// Connects as [`GcsBackend::connect`] does and hands out the storage built over the bucket.
+    pub(crate) async fn build(
+        config: GcsConfig,
+        registry: Arc<dyn JobDefinitionRegistry>,
+        metrics: Arc<dyn MetricsSink>,
+    ) -> Result<ObjectStorage<Self>, Error> {
+        let store = Self::connect(&config, metrics).await?;
+        let codec = config.job_state_codec.codec();
 
         Ok(ObjectStorage::new(
-            Self {
-                client,
-                content_type: codec.content_type(),
-                metrics,
-                list_page_size: config.list_page_size,
-                request_timeout: config.request_timeout,
-            },
-            state_object_keys,
+            store,
+            JobPaths::new(config.state_prefix, codec),
             codec,
             registry,
-            retrier,
+            Retrier::new(config.retrier_config),
         ))
     }
 
@@ -367,7 +376,7 @@ impl GcsBackend {
     ///
     /// Separate from [`GcsBackend::send_object_request`] because the check runs before there
     /// is a `GcsBackend` to run it through, and without a timeout of its own a connection that
-    /// is accepted and never answered holds [`GcsBackend::build`] - and with it the
+    /// is accepted and never answered holds [`GcsBackend::connect`] - and with it the
     /// whole pool's start-up - for as long as it lives.
     async fn send_bucket_request(
         request: impl Future<Output = Result<JsonApiResponse, GcsRequestError>> + Send,
@@ -498,7 +507,7 @@ impl Backend for GcsBackend {
     async fn get_object(
         &self,
         key: &str,
-        expected_version: &str,
+        expected_version: Option<&str>,
         cancel_token: &CancellationToken,
     ) -> StorageResult<Vec<u8>> {
         self.send_object_request(
@@ -652,7 +661,7 @@ mod tests {
 
     /// Builds a store pointed at `endpoint` field by field.
     ///
-    /// Constructed this way rather than through [`GcsBackend::build`], which checks the
+    /// Constructed this way rather than through [`GcsBackend::connect`], which checks the
     /// bucket before handing one out and therefore cannot be reached against an endpoint serving a
     /// script of its own; adding a way past that check to the production path would be a second way
     /// to configure the same thing.
@@ -674,7 +683,7 @@ mod tests {
         GcsBackend {
             client: GcsHttpClient::try_new(endpoint, "jobs", credentials)
                 .expect("the test endpoint must form a client"),
-            content_type: JobStateCodecKind::Json.build().content_type(),
+            content_type: JobStateCodecKind::Json.codec().content_type(),
             metrics,
             list_page_size: DEFAULT_LIST_PAGE_SIZE,
             request_timeout: LOCAL_ENDPOINT_TIMEOUT,
@@ -683,11 +692,11 @@ mod tests {
 
     /// The storage a case reaching `Storage` goes through, over `store`.
     fn build_storage_over_store(store: GcsBackend) -> ObjectStorage<GcsBackend> {
-        let codec = JobStateCodecKind::Json.build();
+        let codec = JobStateCodecKind::Json.codec();
 
         ObjectStorage::new(
             store,
-            JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec.as_ref()),
+            JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec),
             codec,
             Arc::new(UnusedJobRegistry),
             Retrier::new(RetrierConfig::default()),
@@ -718,7 +727,9 @@ mod tests {
         ));
         let store = build_store_against(endpoint.endpoint(), Arc::new(NoopMetrics));
 
-        let read_result = store.get_object("jobs/job/state-1.json", "41", &CancellationToken::new()).await;
+        let read_result = store
+            .get_object("jobs/job/state-1.json", Some("41"), &CancellationToken::new())
+            .await;
 
         assert!(
             read_result.is_err(),
@@ -1076,7 +1087,7 @@ mod tests {
         let store = build_store_against(endpoint.endpoint(), Arc::new(NoopMetrics));
 
         let error = store
-            .get_object("jobs/job/state-1.json", "41", &CancellationToken::new())
+            .get_object("jobs/job/state-1.json", Some("41"), &CancellationToken::new())
             .await
             .expect_err("an iteration that is not stored must not read as a state");
 
@@ -1191,7 +1202,9 @@ mod tests {
         .await;
         let store = build_store_against(endpoint.endpoint(), Arc::new(NoopMetrics));
 
-        let read_result = store.get_object("jobs/job/state-1.json", "41", &CancellationToken::new()).await;
+        let read_result = store
+            .get_object("jobs/job/state-1.json", Some("41"), &CancellationToken::new())
+            .await;
 
         assert!(
             matches!(read_result, Err(StorageError::ServiceUnavailable)),
@@ -1303,7 +1316,9 @@ mod tests {
         let store = build_store_against(&endpoint, Arc::new(NoopMetrics));
 
         let started = Instant::now();
-        let read_result = store.get_object("jobs/job/state-1.json", "41", &CancellationToken::new()).await;
+        let read_result = store
+            .get_object("jobs/job/state-1.json", Some("41"), &CancellationToken::new())
+            .await;
         let elapsed = started.elapsed();
 
         accepting.abort();

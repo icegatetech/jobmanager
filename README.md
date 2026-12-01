@@ -130,13 +130,37 @@ including the registry they read job settings from.
 Job state serializes as either JSON (readable, debuggable) or CBOR (compact) — pick with
 `JobStateCodecKind`.
 
+## Reading job state
+
+`JobStateReader` lists and reads the state a pool stores, for a tool that explains a job without
+running one — an operator console, a diagnostic script. Build it from the configuration the pool
+uses, with `JobStateReader::s3`, `::azure` or `::gcs`; it reads the state under that
+configuration's prefix:
+
+- `list_jobs` — every job that has state, each with the iterations the store holds, newest first,
+  and what the listing says of each object: when it was last written, and its size.
+- `list_iterations` — the same for one job.
+- `read_iteration` — one iteration, as a `JobRun` holding a `TaskRun` per task.
+  `TaskRun::condition(now)` says what a task's state means at a moment you name, by the rules the
+  workers act on: running, lease expired, retry pending, past its lifetime, and so on.
+
+What it never does: write, delete, take a task, or create the bucket or container — building a
+reader fails when the container is not there, whatever the configuration allows. It shares no
+client or cache with a pool, so it adds nothing to a pool's passes. It reads objects of either
+codec, each by the codec its key names. It does not retry: a call that failed is yours to repeat.
+Cleanup goes on deleting old iterations while you read, so an iteration a listing named reads as
+`None` once it is gone.
+
+Each call costs the listing pages or the one read its documentation names, and the numbers it is
+held to are in the register `make quota` prints, among the scenarios a pool repeats.
+
 ## Features
 
 | Feature         | Default | What it brings                                                                                         |
 |-----------------|---------|--------------------------------------------------------------------------------------------------------|
-| `storage-s3`    | yes     | `.s3(config)` and the `aws-sdk-s3` / `aws-config` dependencies                                         |
-| `storage-azure` | no      | `.azure(config)` and the `azure_storage_blob` / `azure_core` dependencies                              |
-| `storage-gcs`   | no      | `.gcs(config)` and the `google-cloud-auth` / `reqwest` / `http` dependencies                           |
+| `storage-s3`    | yes     | `.s3(config)`, `JobStateReader::s3` and the `aws-sdk-s3` / `aws-config` dependencies                   |
+| `storage-azure` | no      | `.azure(config)`, `JobStateReader::azure` and the `azure_storage_blob` / `azure_core` dependencies     |
+| `storage-gcs`   | no      | `.gcs(config)`, `JobStateReader::gcs` and the `google-cloud-auth` / `reqwest` / `http` dependencies    |
 | `metrics-otel`  | no      | `OtelMetrics`, the `MetricsSink` implementation over OpenTelemetry, and the `opentelemetry` dependency |
 
 At least one storage backend feature must be selected — `storage-s3`, `storage-azure` or

@@ -16,6 +16,7 @@ pub(crate) mod http_error;
 pub(crate) mod in_memory;
 pub(crate) mod object_storage;
 pub(crate) mod paths;
+pub(crate) mod reader;
 #[cfg(feature = "storage-s3")]
 pub(crate) mod s3;
 #[cfg(feature = "storage-s3")]

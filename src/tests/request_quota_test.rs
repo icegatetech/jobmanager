@@ -11,7 +11,7 @@ use super::common::storage_wrapper::{ContendedSave, ContendingStorage, Iteration
 use super::common::waiting::{
     CONDITION_TIMEOUT, OBSERVATION_WINDOW, measure_settled_requests, wait_until, wait_until_job_is_processed,
 };
-use super::common::{meta_of, persist_completed_iterations};
+use super::common::{UnusedJobRegistry, meta_of, persist_completed_iterations};
 use crate::core::job::{Job, JobCode, JobDefinition, JobDefinitionId, JobStatus, TaskLimits};
 use crate::core::registry::JobRegistry;
 use crate::core::task::{DependencyTolerance, TaskCode, TaskDefinition, TaskRef, TaskStatus};
@@ -1199,10 +1199,7 @@ async fn run_trimming_a_tail_of_two_iterations(
     // count and the same request numbers, and what it would have thrown away is the state the job
     // runs on. The names are read back as iteration numbers so the assertion is about iterations,
     // which is what the retention boundary is stated in.
-    let state_object_keys = JobPaths::new(
-        TRIMMED_TAIL_STATE_PREFIX.to_string(),
-        JobStateCodecKind::Json.build().as_ref(),
-    );
+    let state_object_keys = JobPaths::new(TRIMMED_TAIL_STATE_PREFIX.to_string(), JobStateCodecKind::Json.codec());
     let kept_keys = harness.read_state_keys(TRIMMED_TAIL_STATE_PREFIX).await?;
     let mut kept_iter_nums = kept_keys
         .iter()
@@ -1232,6 +1229,158 @@ async fn run_trimming_a_tail_of_two_iterations(
     Ok(())
 }
 
+/// Prefix the reader scenarios keep their state under.
+const READ_STATE_PREFIX: &str = "read-state";
+
+/// Store the reader scenarios write their state through, recording nothing: the counters hold what
+/// the reader was billed for and nothing the fixture owed.
+async fn build_unmeasured_state_writer(
+    harness: &dyn ProviderHarness,
+) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
+    harness
+        .build_storage(&ProviderStorageRequest::new(
+            READ_STATE_PREFIX,
+            JobStateCodecKind::Json,
+            Arc::new(UnusedJobRegistry),
+            Arc::new(NoopMetrics),
+        ))
+        .await
+}
+
+/// The reader of the stored state over [`READ_STATE_PREFIX`], every request it makes recorded by
+/// `metrics`.
+fn build_reader_request(metrics: &Arc<CountingMetrics>) -> ProviderStorageRequest {
+    ProviderStorageRequest::new(
+        READ_STATE_PREFIX,
+        JobStateCodecKind::Json,
+        Arc::new(UnusedJobRegistry),
+        Arc::clone(metrics) as Arc<dyn MetricsSink>,
+    )
+}
+
+/// Run quota of listing every job: one listing request per page of keys, at the page size the
+/// reader's configuration names, and no read however many jobs and iterations the listing names.
+/// Five state objects are one page at a provider's default size, and three pages at two a page.
+///
+/// `list_page_size` and `expected_listings` are what the wrappers below differ in, and the total
+/// is asserted whole, so a request under any other pair cannot hide behind the named one.
+///
+/// Checked by breaking each number once. One: asking for a page of one object instead of the
+/// configured size makes it five. Three: the same break makes it five, and stopping after the first
+/// page leaves out the iterations the listing is asserted to name.
+async fn run_listing_every_job_of_five_state_objects(
+    harness: &dyn ProviderHarness,
+    list_page_size: Option<i32>,
+    expected_listings: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let writer = build_unmeasured_state_writer(harness).await?;
+    persist_completed_iterations(writer.as_ref(), &JobCode::new("job_a"), 1..=3).await?;
+    persist_completed_iterations(writer.as_ref(), &JobCode::new("job_b"), 1..=2).await?;
+    let metrics = Arc::new(CountingMetrics::default());
+    let mut reader_request = build_reader_request(&metrics);
+    if let Some(list_page_size) = list_page_size {
+        reader_request = reader_request.with_list_page_size(list_page_size);
+    }
+    let reader = harness.build_reader(&reader_request).await?;
+
+    let job_listings = reader.list_jobs(&CancellationToken::new()).await?;
+
+    let listed_iterations = job_listings
+        .iter()
+        .map(|job_listing| job_listing.iterations().len())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed_iterations,
+        vec![3, 2],
+        "the scenario is about five state objects of two jobs, every one of them listed"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        expected_listings,
+        "a listing page is one request"
+    );
+    assert_eq!(
+        metrics.storage_operations_total(),
+        expected_listings,
+        "and nothing else is billed: no read, no refused request, no retry"
+    );
+    Ok(())
+}
+
+/// Run quota of listing a job's iterations: one listing request, its iterations fitting a provider's
+/// default page. Nothing is read - the listing alone names each iteration, its size and when it was
+/// last written.
+///
+/// Checked by breaking it: asking for a page of one object instead of the configured size makes it
+/// three listings.
+async fn run_listing_a_jobs_three_iterations_costs_one_listing(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("listed_job");
+    let writer = build_unmeasured_state_writer(harness).await?;
+    persist_completed_iterations(writer.as_ref(), &job_code, 1..=3).await?;
+    let metrics = Arc::new(CountingMetrics::default());
+    let reader = harness.build_reader(&build_reader_request(&metrics)).await?;
+
+    let iterations = reader.list_iterations(&job_code, &CancellationToken::new()).await?;
+
+    assert_eq!(
+        iterations.len(),
+        3,
+        "the scenario is about three iterations, every one of them listed"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        1,
+        "a job's iterations are one listing"
+    );
+    assert_eq!(
+        metrics.storage_operations_total(),
+        1,
+        "and nothing else is billed: no read, no refused request, no retry"
+    );
+    Ok(())
+}
+
+/// Run quota of reading an iteration a listing named: the listing and one `GET` of the object,
+/// whatever version it stands at - two requests in all. The listing is part of the price because
+/// the read cannot be made without it: it is what names the codec the object is decoded by.
+///
+/// Checked by breaking it: listing the job again inside `read_iteration`, to make sure the iteration
+/// is still there before reading it, adds a listing and makes it three.
+async fn run_reading_a_listed_iteration_costs_one_listing_and_one_get(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("read_job");
+    let cancel_token = CancellationToken::new();
+    let writer = build_unmeasured_state_writer(harness).await?;
+    persist_completed_iterations(writer.as_ref(), &job_code, [1]).await?;
+    let metrics = Arc::new(CountingMetrics::default());
+    let reader = harness.build_reader(&build_reader_request(&metrics)).await?;
+    let iterations = reader.list_iterations(&job_code, &cancel_token).await?;
+    let newest = iterations.first().ok_or("the stored iteration must be listed")?;
+
+    let run = reader.read_iteration(&job_code, newest, &cancel_token).await?;
+
+    assert_eq!(
+        run.map(|run| run.iter_num()),
+        Some(1),
+        "the scenario is about an iteration that is stored and read whole"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        1,
+        "the listing that names the iteration"
+    );
+    assert_eq!(metrics.storage_operations("GET", "OK"), 1, "and the one read of it");
+    assert_eq!(
+        metrics.storage_operations_total(),
+        2,
+        "and nothing else is billed: no refused request, no retry"
+    );
+    Ok(())
+}
+
 /// The quotas as the S3 backend pays them. Each wrapper names its number, and what the number
 /// holds - and the break that was used to check it - is written once on the body it runs.
 #[cfg(feature = "storage-s3")]
@@ -1246,7 +1395,9 @@ mod on_s3 {
         run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests,
         run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests,
         run_a_run_with_a_tolerant_dependent_costs_seven_requests,
+        run_listing_a_jobs_three_iterations_costs_one_listing, run_listing_every_job_of_five_state_objects,
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
@@ -1357,6 +1508,33 @@ mod on_s3 {
         crate::tests::common::init_tracing();
         run_trimming_a_tail_of_two_iterations(&S3ProviderHarness::start().await?, 1, 3).await
     }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_costs_one_listing_on_s3() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&S3ProviderHarness::start().await?, None, 1).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_two_per_page_costs_three_listings_on_s3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&S3ProviderHarness::start().await?, Some(2), 3).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_jobs_three_iterations_costs_one_listing_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_jobs_three_iterations_costs_one_listing(&S3ProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn reading_a_listed_iteration_costs_one_listing_and_one_get_on_s3() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get(&S3ProviderHarness::start().await?).await
+    }
 }
 
 /// The same quotas as the Azure backend pays them. Every scenario a pool repeats costs the same on
@@ -1379,7 +1557,9 @@ mod on_azure {
         run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests,
         run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests,
         run_a_run_with_a_tolerant_dependent_costs_seven_requests,
+        run_listing_a_jobs_three_iterations_costs_one_listing, run_listing_every_job_of_five_state_objects,
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
@@ -1496,6 +1676,33 @@ mod on_azure {
         crate::tests::common::init_tracing();
         run_trimming_a_tail_of_two_iterations(&AzureProviderHarness::start().await?, 2, 4).await
     }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_costs_one_listing_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&AzureProviderHarness::start().await?, None, 1).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_two_per_page_costs_three_listings_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&AzureProviderHarness::start().await?, Some(2), 3).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_jobs_three_iterations_costs_one_listing_on_azure() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_jobs_three_iterations_costs_one_listing(&AzureProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn reading_a_listed_iteration_costs_one_listing_and_one_get_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get(&AzureProviderHarness::start().await?).await
+    }
 }
 
 /// The same quotas as the Google Cloud Storage backend pays them. Every scenario a pool repeats
@@ -1506,6 +1713,11 @@ mod on_azure {
 /// Trimming a tail is the exception and the reason this name carries the Azure number rather than
 /// the S3 one: the JSON API has a batch endpoint, and reaching it means a `multipart/mixed` body of
 /// sub-requests that `gcs_client` does not build, so a sweep costs a request per iteration.
+///
+/// Listing every job two objects a page has no number here: `storage-testbench` answers a listing
+/// with every match and no page token, whatever `maxResults` asks for, so the pages that number
+/// counts never happen against it. This backend's paging is stated by its own scripted case,
+/// `a_listing_answered_in_two_pages_is_asked_for_whole`.
 #[cfg(feature = "storage-gcs")]
 mod on_gcs {
     use super::{
@@ -1518,7 +1730,9 @@ mod on_gcs {
         run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests,
         run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests,
         run_a_run_with_a_tolerant_dependent_costs_seven_requests,
+        run_listing_a_jobs_three_iterations_costs_one_listing, run_listing_every_job_of_five_state_objects,
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
@@ -1628,5 +1842,25 @@ mod on_gcs {
     async fn trimming_a_tail_of_two_iterations_costs_four_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_trimming_a_tail_of_two_iterations(&GcsProviderHarness::start().await?, 2, 4).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_costs_one_listing_on_gcs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&GcsProviderHarness::start().await?, None, 1).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_jobs_three_iterations_costs_one_listing_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_jobs_three_iterations_costs_one_listing(&GcsProviderHarness::start().await?).await
+    }
+
+    #[tokio::test]
+    async fn reading_a_listed_iteration_costs_one_listing_and_one_get_on_gcs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get(&GcsProviderHarness::start().await?).await
     }
 }

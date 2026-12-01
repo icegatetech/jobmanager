@@ -18,6 +18,9 @@
 //! `storage-gcs` carry the Azure Blob Storage and Google Cloud Storage backends behind
 //! `JobsManagerBuilder::azure` and `JobsManagerBuilder::gcs`. The README lists them.
 //!
+//! [`JobStateReader`] reads the stored state back without running a pool - the jobs, their
+//! iterations, and one iteration with the verdict on each of its tasks - and never writes it.
+//!
 //! # Example
 //!
 //! [`examples/`] holds a worked version of every shape the crate is used in, including one per
@@ -136,7 +139,7 @@ mod storage;
 // Types of other crates that the public API hands out or takes in. They are re-exported so a
 // consumer has one right path to each of them; the version of any of these is part of this crate's
 // contract, so raising one is a breaking change of this crate.
-pub use chrono::{DateTime, Utc};
+pub use chrono::{DateTime, TimeDelta, Utc};
 #[cfg(feature = "metrics-otel")]
 pub use opentelemetry::metrics::Meter;
 pub use tokio_util::sync::CancellationToken;
@@ -169,6 +172,7 @@ pub use crate::infra::retrier::RetrierConfig;
 pub use crate::storage::azure::AzureConfig;
 #[cfg(feature = "storage-gcs")]
 pub use crate::storage::gcs::GcsConfig;
+pub use crate::storage::reader::{IterationListing, JobListing, JobRun, JobStateReader, TaskRun};
 #[cfg(feature = "storage-s3")]
 pub use crate::storage::s3::S3Config;
 pub use crate::storage::state_codec::JobStateCodecKind;

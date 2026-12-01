@@ -141,6 +141,43 @@ impl StoredJob {
         &self.code
     }
 
+    pub(crate) const fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) const fn iter_num(&self) -> u64 {
+        self.iter_num
+    }
+
+    pub(crate) const fn status(&self) -> &JobStatus {
+        &self.status
+    }
+
+    pub(crate) const fn updated_by(&self) -> Uuid {
+        self.updated_by
+    }
+
+    pub(crate) const fn started_at(&self) -> DateTime<Utc> {
+        self.started_at
+    }
+
+    pub(crate) const fn running_at(&self) -> Option<DateTime<Utc>> {
+        self.running_at
+    }
+
+    pub(crate) const fn completed_at(&self) -> Option<DateTime<Utc>> {
+        self.completed_at
+    }
+
+    /// The job's code and its tasks, each rebuilt as [`Self::into_job`] rebuilds it - for a reader
+    /// of the stored state, which has no job description to rebuild the job itself with.
+    pub(crate) fn into_code_and_tasks(self) -> (JobCode, Vec<Task>) {
+        (
+            JobCode::new(self.code),
+            self.tasks.into_iter().map(StoredTask::into_task).collect(),
+        )
+    }
+
     pub(crate) fn from_job(job: &Job) -> Self {
         Self {
             id: *job.id(),

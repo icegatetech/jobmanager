@@ -2,7 +2,9 @@
 //!
 //! This is the lower half of the split `AGENTS.md` states as "a backend maps state, it does not
 //! decide it". A [`Backend`] answers requests; the decisions those requests carry out belong to
-//! [`ObjectStorage`](super::object_storage::ObjectStorage), which is the only caller.
+//! its callers - [`ObjectStorage`](super::object_storage::ObjectStorage), which keeps the state
+//! workers run on, and [`JobStateReader`](super::reader::JobStateReader), which only lists and
+//! reads it.
 //!
 //! What a backend owns: one provider operation per method and one request per call, the operation
 //! that request is recorded under, which refusal that call accepts as the answer it asked for, what
@@ -73,13 +75,8 @@ pub(crate) struct ListedObject {
     /// When the provider says the object was last written, absent where the listing left it out.
     /// Providers answer in whole seconds or finer, so two objects written within one second can
     /// carry the same instant.
-    // Read by the job state reader, which reports it to a console; until that reader lands the
-    // library build has no reader of this field and only the tests look at it.
-    #[allow(dead_code)]
     pub last_modified: Option<DateTime<Utc>>,
     /// Length of the object in bytes, absent where the listing left it out.
-    // Read by the job state reader together with `last_modified`.
-    #[allow(dead_code)]
     pub size: Option<u64>,
 }
 
@@ -148,11 +145,21 @@ pub(crate) trait Backend: Send + Sync {
         cancel_token: &CancellationToken,
     ) -> StorageResult<String>;
 
-    /// Reads the object whose stored version is `expected_version`.
+    /// Reads the object at the version `expected_version` names, or at whatever version it is stored
+    /// for `None`.
+    ///
+    /// A worker always names one: the version it read is what its next write is conditioned on, so
+    /// the body has to be of that version. `None` is for a reader that holds no version and writes
+    /// nothing back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`](crate::storage::StorageError::NotFound) when no object is
+    /// stored under `key`.
     async fn get_object(
         &self,
         key: &str,
-        expected_version: &str,
+        expected_version: Option<&str>,
         cancel_token: &CancellationToken,
     ) -> StorageResult<Vec<u8>>;
 
@@ -360,7 +367,7 @@ async fn send_request_internal<T, E>(
 // `tokio::select!` in `Retrier::retry` is not, because that loop is shared with `execution` and
 // would start letting a ready `Done` beat a cancellation.
 // TODO(low): the request each backend checks its container with does not come through here, and the
-// timeout around it is written in three forms - inline in `S3Backend::build`, as
+// timeout around it is written in three forms - inline in `S3Backend::connect`, as
 // `AzureBackend::send_container_request`, as `GcsBackend::send_bucket_request`. What is unresolved
 // is the name a shared one would take: it has to tell that request apart from one of the working
 // pass, and naming it by the phase of the life cycle it belongs to is a direction, not a decision.

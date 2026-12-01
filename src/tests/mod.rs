@@ -32,6 +32,7 @@ mod request_quota_test;
 mod shutdown_test;
 mod simple_job_test;
 mod skipped_branch_test;
+mod state_reader_test;
 mod task_attempt_limit_test;
 mod task_deadline_cancel_test;
 mod task_dependencies_test;

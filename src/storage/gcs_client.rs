@@ -154,17 +154,18 @@ impl GcsHttpClient {
             .await
     }
 
-    /// Reads the bytes of `key`, but only while its stored generation is `if_generation_match`.
+    /// Reads the bytes of `key`, but only while its stored generation is `if_generation_match` -
+    /// whatever generation it stands at for `None`.
     pub(crate) async fn get_object(
         &self,
         key: &str,
-        if_generation_match: &str,
+        if_generation_match: Option<&str>,
     ) -> Result<JsonApiResponse, GcsRequestError> {
-        let url = format!(
-            "{}?alt=media&ifGenerationMatch={}",
-            self.build_object_url(key),
-            encode_uri_component(if_generation_match)
-        );
+        let mut url = format!("{}?alt=media", self.build_object_url(key));
+        if let Some(generation) = if_generation_match {
+            url.push_str("&ifGenerationMatch=");
+            url.push_str(&encode_uri_component(generation));
+        }
 
         self.send_request(self.http.get(url)).await
     }
