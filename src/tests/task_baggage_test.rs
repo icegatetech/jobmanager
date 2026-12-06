@@ -898,34 +898,34 @@ mod on_s3 {
     async fn start_baggage_is_stored_with_the_save_that_starts_the_task_on_s3() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_start_baggage_is_stored_with_the_save_that_starts_the_task(&S3ProviderHarness::start().await?).await
+        run_start_baggage_is_stored_with_the_save_that_starts_the_task(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retried_task_holds_only_the_start_baggage_of_its_latest_execution_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution(&S3ProviderHarness::start().await?)
+        run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution(&S3ProviderHarness::shared().await?)
             .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pool_without_a_hook_stores_no_start_baggage_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_pool_without_a_hook_stores_no_start_baggage(&S3ProviderHarness::start().await?).await
+        run_a_pool_without_a_hook_stores_no_start_baggage(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn the_hook_sees_the_execution_span_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_the_hook_sees_the_execution_span(&S3ProviderHarness::start().await?).await
+        run_the_hook_sees_the_execution_span(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn executor_baggage_is_saved_with_the_completion_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
             ExecutionEnding::Completion,
         )
         .await
@@ -935,7 +935,7 @@ mod on_s3 {
     async fn executor_baggage_is_saved_with_a_deferred_completion_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
             ExecutionEnding::DeferredCompletion,
         )
         .await
@@ -944,20 +944,20 @@ mod on_s3 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_executor_entry_replaces_the_start_entry_of_its_key_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_executor_entry_replaces_the_start_entry_of_its_key(&S3ProviderHarness::start().await?).await
+        run_an_executor_entry_replaces_the_start_entry_of_its_key(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_added_task_carries_its_definition_baggage_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_added_task_carries_its_definition_baggage(&S3ProviderHarness::start().await?).await
+        run_an_added_task_carries_its_definition_baggage(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn executor_baggage_is_saved_with_a_failure_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
             ExecutionEnding::Failure,
         )
         .await
@@ -967,7 +967,7 @@ mod on_s3 {
     async fn executor_baggage_is_saved_with_a_skipped_branch_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
             ExecutionEnding::SkippedBranch,
         )
         .await
@@ -977,7 +977,7 @@ mod on_s3 {
     async fn executor_baggage_is_saved_with_a_terminal_failure_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
             ExecutionEnding::TerminalFailure,
         )
         .await
@@ -986,32 +986,32 @@ mod on_s3 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_execution_saves_no_baggage_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_cancelled_execution_saves_no_baggage(&S3ProviderHarness::start().await?).await
+        run_a_cancelled_execution_saves_no_baggage(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_handle_refuses_baggage_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_closed_handle_refuses_baggage(&S3ProviderHarness::start().await?).await
+        run_a_closed_handle_refuses_baggage(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_extension_past_the_total_is_refused_to_the_executor_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_extension_past_the_total_is_refused_to_the_executor(&S3ProviderHarness::start().await?).await
+        run_an_extension_past_the_total_is_refused_to_the_executor(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_executor_names_its_run_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_the_executor_names_its_run(&S3ProviderHarness::start().await?).await
+        run_the_executor_names_its_run(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retry_does_not_carry_the_executor_baggage_of_the_execution_before_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before(&S3ProviderHarness::start().await?)
+        run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before(&S3ProviderHarness::shared().await?)
             .await
     }
 }
@@ -1035,34 +1035,34 @@ mod on_azure {
     async fn start_baggage_is_stored_with_the_save_that_starts_the_task_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_start_baggage_is_stored_with_the_save_that_starts_the_task(&AzureProviderHarness::start().await?).await
+        run_start_baggage_is_stored_with_the_save_that_starts_the_task(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retried_task_holds_only_the_start_baggage_of_its_latest_execution_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution(&AzureProviderHarness::start().await?)
+        run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution(&AzureProviderHarness::shared().await?)
             .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pool_without_a_hook_stores_no_start_baggage_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_pool_without_a_hook_stores_no_start_baggage(&AzureProviderHarness::start().await?).await
+        run_a_pool_without_a_hook_stores_no_start_baggage(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn the_hook_sees_the_execution_span_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_the_hook_sees_the_execution_span(&AzureProviderHarness::start().await?).await
+        run_the_hook_sees_the_execution_span(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn executor_baggage_is_saved_with_the_completion_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             ExecutionEnding::Completion,
         )
         .await
@@ -1072,7 +1072,7 @@ mod on_azure {
     async fn executor_baggage_is_saved_with_a_deferred_completion_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             ExecutionEnding::DeferredCompletion,
         )
         .await
@@ -1082,20 +1082,20 @@ mod on_azure {
     async fn an_executor_entry_replaces_the_start_entry_of_its_key_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_an_executor_entry_replaces_the_start_entry_of_its_key(&AzureProviderHarness::start().await?).await
+        run_an_executor_entry_replaces_the_start_entry_of_its_key(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_added_task_carries_its_definition_baggage_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_added_task_carries_its_definition_baggage(&AzureProviderHarness::start().await?).await
+        run_an_added_task_carries_its_definition_baggage(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn executor_baggage_is_saved_with_a_failure_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             ExecutionEnding::Failure,
         )
         .await
@@ -1105,7 +1105,7 @@ mod on_azure {
     async fn executor_baggage_is_saved_with_a_skipped_branch_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             ExecutionEnding::SkippedBranch,
         )
         .await
@@ -1115,7 +1115,7 @@ mod on_azure {
     async fn executor_baggage_is_saved_with_a_terminal_failure_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             ExecutionEnding::TerminalFailure,
         )
         .await
@@ -1124,33 +1124,33 @@ mod on_azure {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_execution_saves_no_baggage_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_cancelled_execution_saves_no_baggage(&AzureProviderHarness::start().await?).await
+        run_a_cancelled_execution_saves_no_baggage(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_handle_refuses_baggage_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_closed_handle_refuses_baggage(&AzureProviderHarness::start().await?).await
+        run_a_closed_handle_refuses_baggage(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_extension_past_the_total_is_refused_to_the_executor_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_an_extension_past_the_total_is_refused_to_the_executor(&AzureProviderHarness::start().await?).await
+        run_an_extension_past_the_total_is_refused_to_the_executor(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_executor_names_its_run_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_the_executor_names_its_run(&AzureProviderHarness::start().await?).await
+        run_the_executor_names_its_run(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retry_does_not_carry_the_executor_baggage_of_the_execution_before_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before(&AzureProviderHarness::start().await?)
+        run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before(&AzureProviderHarness::shared().await?)
             .await
     }
 }
@@ -1174,34 +1174,34 @@ mod on_gcs {
     async fn start_baggage_is_stored_with_the_save_that_starts_the_task_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_start_baggage_is_stored_with_the_save_that_starts_the_task(&GcsProviderHarness::start().await?).await
+        run_start_baggage_is_stored_with_the_save_that_starts_the_task(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retried_task_holds_only_the_start_baggage_of_its_latest_execution_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution(&GcsProviderHarness::start().await?)
+        run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution(&GcsProviderHarness::shared().await?)
             .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pool_without_a_hook_stores_no_start_baggage_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_pool_without_a_hook_stores_no_start_baggage(&GcsProviderHarness::start().await?).await
+        run_a_pool_without_a_hook_stores_no_start_baggage(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn the_hook_sees_the_execution_span_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_the_hook_sees_the_execution_span(&GcsProviderHarness::start().await?).await
+        run_the_hook_sees_the_execution_span(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn executor_baggage_is_saved_with_the_completion_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             ExecutionEnding::Completion,
         )
         .await
@@ -1211,7 +1211,7 @@ mod on_gcs {
     async fn executor_baggage_is_saved_with_a_deferred_completion_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             ExecutionEnding::DeferredCompletion,
         )
         .await
@@ -1220,20 +1220,20 @@ mod on_gcs {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_executor_entry_replaces_the_start_entry_of_its_key_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_executor_entry_replaces_the_start_entry_of_its_key(&GcsProviderHarness::start().await?).await
+        run_an_executor_entry_replaces_the_start_entry_of_its_key(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_added_task_carries_its_definition_baggage_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_added_task_carries_its_definition_baggage(&GcsProviderHarness::start().await?).await
+        run_an_added_task_carries_its_definition_baggage(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn executor_baggage_is_saved_with_a_failure_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             ExecutionEnding::Failure,
         )
         .await
@@ -1243,7 +1243,7 @@ mod on_gcs {
     async fn executor_baggage_is_saved_with_a_skipped_branch_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             ExecutionEnding::SkippedBranch,
         )
         .await
@@ -1253,7 +1253,7 @@ mod on_gcs {
     async fn executor_baggage_is_saved_with_a_terminal_failure_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_executor_baggage_is_saved_with_the_write_ending_its_execution(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             ExecutionEnding::TerminalFailure,
         )
         .await
@@ -1262,32 +1262,32 @@ mod on_gcs {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_execution_saves_no_baggage_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_cancelled_execution_saves_no_baggage(&GcsProviderHarness::start().await?).await
+        run_a_cancelled_execution_saves_no_baggage(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_handle_refuses_baggage_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_closed_handle_refuses_baggage(&GcsProviderHarness::start().await?).await
+        run_a_closed_handle_refuses_baggage(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_extension_past_the_total_is_refused_to_the_executor_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_extension_past_the_total_is_refused_to_the_executor(&GcsProviderHarness::start().await?).await
+        run_an_extension_past_the_total_is_refused_to_the_executor(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_executor_names_its_run_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_the_executor_names_its_run(&GcsProviderHarness::start().await?).await
+        run_the_executor_names_its_run(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retry_does_not_carry_the_executor_baggage_of_the_execution_before_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before(&GcsProviderHarness::start().await?)
+        run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before(&GcsProviderHarness::shared().await?)
             .await
     }
 }

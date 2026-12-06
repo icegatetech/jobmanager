@@ -209,7 +209,7 @@ mod on_s3 {
     #[tokio::test]
     async fn a_job_runs_every_iteration_of_its_budget_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_job_iterations(&S3ProviderHarness::start().await?).await
+        run_job_iterations(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -221,7 +221,7 @@ mod on_azure {
     #[tokio::test]
     async fn a_job_runs_every_iteration_of_its_budget_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_job_iterations(&AzureProviderHarness::start().await?).await
+        run_job_iterations(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -233,6 +233,6 @@ mod on_gcs {
     #[tokio::test]
     async fn a_job_runs_every_iteration_of_its_budget_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_job_iterations(&GcsProviderHarness::start().await?).await
+        run_job_iterations(&GcsProviderHarness::shared().await?).await
     }
 }

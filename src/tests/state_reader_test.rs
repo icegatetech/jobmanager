@@ -910,81 +910,81 @@ mod on_s3 {
     #[tokio::test]
     async fn reader_lists_every_job_with_its_iterations_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_lists_every_job_with_its_iterations(&S3ProviderHarness::start().await?).await
+        run_reader_lists_every_job_with_its_iterations(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_lists_a_jobs_iterations_newest_first_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_lists_a_jobs_iterations_newest_first(&S3ProviderHarness::start().await?).await
+        run_reader_lists_a_jobs_iterations_newest_first(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reads_a_completed_run_with_its_tasks_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reads_a_completed_run_with_its_tasks(&S3ProviderHarness::start().await?).await
+        run_reader_reads_a_completed_run_with_its_tasks(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reads_back_every_setting_a_task_was_defined_with_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reads_back_every_setting_a_task_was_defined_with(&S3ProviderHarness::start().await?).await
+        run_reader_reads_back_every_setting_a_task_was_defined_with(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_returns_definition_baggage_merged_under_execution_baggage_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_returns_definition_baggage_merged_under_execution_baggage(&S3ProviderHarness::start().await?).await
+        run_reader_returns_definition_baggage_merged_under_execution_baggage(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn listing_a_prefix_or_a_job_without_state_is_empty_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_listing_a_prefix_or_a_job_without_state_is_empty(&S3ProviderHarness::start().await?).await
+        run_listing_a_prefix_or_a_job_without_state_is_empty(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn an_iteration_stored_by_both_codecs_is_listed_once_for_each_on_s3() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&S3ProviderHarness::start().await?).await
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reports_a_retrying_task_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_a_retrying_task(&S3ProviderHarness::start().await?).await
+        run_reader_reports_a_retrying_task(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reports_an_expired_deadline_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_an_expired_deadline(&S3ProviderHarness::start().await?).await
+        run_reader_reports_an_expired_deadline(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn read_of_an_iteration_cleaned_up_after_listing_is_none_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_read_of_an_iteration_cleaned_up_after_listing_is_none(&S3ProviderHarness::start().await?).await
+        run_read_of_an_iteration_cleaned_up_after_listing_is_none(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn listing_skips_keys_that_are_not_state_objects_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_listing_skips_keys_that_are_not_state_objects(&S3ProviderHarness::start().await?).await
+        run_listing_skips_keys_that_are_not_state_objects(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_refuses_a_missing_bucket_and_creates_none_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_refuses_a_missing_bucket_and_creates_none(&S3ProviderHarness::start().await?).await
+        run_reader_refuses_a_missing_bucket_and_creates_none(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_never_writes_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_never_writes(&S3ProviderHarness::start().await?).await
+        run_reader_never_writes(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -1004,84 +1004,84 @@ mod on_azure {
     #[tokio::test]
     async fn reader_lists_every_job_with_its_iterations_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_lists_every_job_with_its_iterations(&AzureProviderHarness::start().await?).await
+        run_reader_lists_every_job_with_its_iterations(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_lists_a_jobs_iterations_newest_first_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_lists_a_jobs_iterations_newest_first(&AzureProviderHarness::start().await?).await
+        run_reader_lists_a_jobs_iterations_newest_first(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reads_a_completed_run_with_its_tasks_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reads_a_completed_run_with_its_tasks(&AzureProviderHarness::start().await?).await
+        run_reader_reads_a_completed_run_with_its_tasks(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reads_back_every_setting_a_task_was_defined_with_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_reader_reads_back_every_setting_a_task_was_defined_with(&AzureProviderHarness::start().await?).await
+        run_reader_reads_back_every_setting_a_task_was_defined_with(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_returns_definition_baggage_merged_under_execution_baggage_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_returns_definition_baggage_merged_under_execution_baggage(&AzureProviderHarness::start().await?)
+        run_reader_returns_definition_baggage_merged_under_execution_baggage(&AzureProviderHarness::shared().await?)
             .await
     }
 
     #[tokio::test]
     async fn listing_a_prefix_or_a_job_without_state_is_empty_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_listing_a_prefix_or_a_job_without_state_is_empty(&AzureProviderHarness::start().await?).await
+        run_listing_a_prefix_or_a_job_without_state_is_empty(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn an_iteration_stored_by_both_codecs_is_listed_once_for_each_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&AzureProviderHarness::start().await?).await
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reports_a_retrying_task_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_a_retrying_task(&AzureProviderHarness::start().await?).await
+        run_reader_reports_a_retrying_task(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reports_an_expired_deadline_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_an_expired_deadline(&AzureProviderHarness::start().await?).await
+        run_reader_reports_an_expired_deadline(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn read_of_an_iteration_cleaned_up_after_listing_is_none_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_read_of_an_iteration_cleaned_up_after_listing_is_none(&AzureProviderHarness::start().await?).await
+        run_read_of_an_iteration_cleaned_up_after_listing_is_none(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn listing_skips_keys_that_are_not_state_objects_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_listing_skips_keys_that_are_not_state_objects(&AzureProviderHarness::start().await?).await
+        run_listing_skips_keys_that_are_not_state_objects(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_refuses_a_missing_bucket_and_creates_none_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_refuses_a_missing_bucket_and_creates_none(&AzureProviderHarness::start().await?).await
+        run_reader_refuses_a_missing_bucket_and_creates_none(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_never_writes_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_never_writes(&AzureProviderHarness::start().await?).await
+        run_reader_never_writes(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -1101,81 +1101,81 @@ mod on_gcs {
     #[tokio::test]
     async fn reader_lists_every_job_with_its_iterations_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_lists_every_job_with_its_iterations(&GcsProviderHarness::start().await?).await
+        run_reader_lists_every_job_with_its_iterations(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_lists_a_jobs_iterations_newest_first_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_lists_a_jobs_iterations_newest_first(&GcsProviderHarness::start().await?).await
+        run_reader_lists_a_jobs_iterations_newest_first(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reads_a_completed_run_with_its_tasks_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reads_a_completed_run_with_its_tasks(&GcsProviderHarness::start().await?).await
+        run_reader_reads_a_completed_run_with_its_tasks(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reads_back_every_setting_a_task_was_defined_with_on_gcs() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_reader_reads_back_every_setting_a_task_was_defined_with(&GcsProviderHarness::start().await?).await
+        run_reader_reads_back_every_setting_a_task_was_defined_with(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_returns_definition_baggage_merged_under_execution_baggage_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_returns_definition_baggage_merged_under_execution_baggage(&GcsProviderHarness::start().await?).await
+        run_reader_returns_definition_baggage_merged_under_execution_baggage(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn listing_a_prefix_or_a_job_without_state_is_empty_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_listing_a_prefix_or_a_job_without_state_is_empty(&GcsProviderHarness::start().await?).await
+        run_listing_a_prefix_or_a_job_without_state_is_empty(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn an_iteration_stored_by_both_codecs_is_listed_once_for_each_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&GcsProviderHarness::start().await?).await
+        run_an_iteration_stored_by_both_codecs_is_listed_once_for_each(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reports_a_retrying_task_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_a_retrying_task(&GcsProviderHarness::start().await?).await
+        run_reader_reports_a_retrying_task(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reader_reports_an_expired_deadline_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_an_expired_deadline(&GcsProviderHarness::start().await?).await
+        run_reader_reports_an_expired_deadline(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn read_of_an_iteration_cleaned_up_after_listing_is_none_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_read_of_an_iteration_cleaned_up_after_listing_is_none(&GcsProviderHarness::start().await?).await
+        run_read_of_an_iteration_cleaned_up_after_listing_is_none(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn listing_skips_keys_that_are_not_state_objects_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_listing_skips_keys_that_are_not_state_objects(&GcsProviderHarness::start().await?).await
+        run_listing_skips_keys_that_are_not_state_objects(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_refuses_a_missing_bucket_and_creates_none_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_refuses_a_missing_bucket_and_creates_none(&GcsProviderHarness::start().await?).await
+        run_reader_refuses_a_missing_bucket_and_creates_none(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn reader_never_writes_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_never_writes(&GcsProviderHarness::start().await?).await
+        run_reader_never_writes(&GcsProviderHarness::shared().await?).await
     }
 }

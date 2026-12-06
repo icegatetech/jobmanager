@@ -104,7 +104,7 @@ async fn run_listed_state_objects_carry_last_modified_and_size(
 async fn listed_state_objects_carry_last_modified_and_size_on_s3() -> Result<(), Box<dyn std::error::Error>> {
     super::common::init_tracing();
     run_listed_state_objects_carry_last_modified_and_size(
-        &super::common::provider_harness::S3ProviderHarness::start().await?,
+        &super::common::provider_harness::S3ProviderHarness::shared().await?,
     )
     .await
 }
@@ -114,7 +114,7 @@ async fn listed_state_objects_carry_last_modified_and_size_on_s3() -> Result<(),
 async fn listed_state_objects_carry_last_modified_and_size_on_azure() -> Result<(), Box<dyn std::error::Error>> {
     super::common::init_tracing();
     run_listed_state_objects_carry_last_modified_and_size(
-        &super::common::provider_harness::AzureProviderHarness::start().await?,
+        &super::common::provider_harness::AzureProviderHarness::shared().await?,
     )
     .await
 }
@@ -124,7 +124,7 @@ async fn listed_state_objects_carry_last_modified_and_size_on_azure() -> Result<
 async fn listed_state_objects_carry_last_modified_and_size_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
     super::common::init_tracing();
     run_listed_state_objects_carry_last_modified_and_size(
-        &super::common::provider_harness::GcsProviderHarness::start().await?,
+        &super::common::provider_harness::GcsProviderHarness::shared().await?,
     )
     .await
 }

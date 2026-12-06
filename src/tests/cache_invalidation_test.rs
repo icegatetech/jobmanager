@@ -224,7 +224,7 @@ mod on_s3 {
     #[tokio::test]
     async fn only_a_pool_keeping_the_read_cache_reports_cache_reads_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_only_a_pool_keeping_the_read_cache_reports_cache_reads(&S3ProviderHarness::start().await?).await
+        run_only_a_pool_keeping_the_read_cache_reports_cache_reads(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -237,7 +237,7 @@ mod on_azure {
     async fn only_a_pool_keeping_the_read_cache_reports_cache_reads_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_only_a_pool_keeping_the_read_cache_reports_cache_reads(&AzureProviderHarness::start().await?).await
+        run_only_a_pool_keeping_the_read_cache_reports_cache_reads(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -249,6 +249,6 @@ mod on_gcs {
     #[tokio::test]
     async fn only_a_pool_keeping_the_read_cache_reports_cache_reads_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_only_a_pool_keeping_the_read_cache_reports_cache_reads(&GcsProviderHarness::start().await?).await
+        run_only_a_pool_keeping_the_read_cache_reports_cache_reads(&GcsProviderHarness::shared().await?).await
     }
 }

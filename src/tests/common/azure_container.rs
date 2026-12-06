@@ -18,6 +18,7 @@ use testcontainers::{
 };
 
 use crate::storage::azure_signing::SharedKeySigningPolicy;
+use crate::tests::common::shared_container::StartedContainer;
 
 /// Container the readiness probe asks about. It is never created, so the emulator answers that it
 /// is not there - an answer only a started service gives, which is the point.
@@ -42,7 +43,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// The container is automatically cleaned up when this struct is dropped.
 pub struct AzureTestContainer {
-    _container: ContainerAsync<GenericImage>,
+    container: ContainerAsync<GenericImage>,
     endpoint: String,
 }
 
@@ -87,10 +88,7 @@ impl AzureTestContainer {
 
         tracing::info!("Azure blob storage emulator container started on {}", endpoint);
 
-        let store = Self {
-            _container: container,
-            endpoint,
-        };
+        let store = Self { container, endpoint };
 
         let probe = store.build_container_client(READINESS_PROBE_CONTAINER)?;
         let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -163,5 +161,11 @@ impl AzureTestContainer {
     #[must_use]
     pub const fn account_key() -> &'static str {
         STORAGE_ACCOUNT_KEY
+    }
+}
+
+impl StartedContainer for AzureTestContainer {
+    fn container_id(&self) -> &str {
+        self.container.id()
     }
 }

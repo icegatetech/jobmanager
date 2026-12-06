@@ -426,7 +426,11 @@ mod on_s3 {
     #[tokio::test]
     async fn a_pool_built_without_the_cache_holds_no_cached_state_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_pool_built_without_the_cache(&S3ProviderHarness::start().await?, Arc::new(CountingMetrics::default())).await
+        run_pool_built_without_the_cache(
+            &S3ProviderHarness::shared().await?,
+            Arc::new(CountingMetrics::default()),
+        )
+        .await
     }
 }
 
@@ -442,7 +446,7 @@ mod on_azure {
     async fn a_pool_built_without_the_cache_holds_no_cached_state_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_pool_built_without_the_cache(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             Arc::new(CountingMetrics::default()),
         )
         .await
@@ -461,7 +465,7 @@ mod on_gcs {
     async fn a_pool_built_without_the_cache_holds_no_cached_state_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_pool_built_without_the_cache(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             Arc::new(CountingMetrics::default()),
         )
         .await

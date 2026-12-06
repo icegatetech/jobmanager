@@ -20,6 +20,7 @@ pub mod provider_harness;
 #[cfg(feature = "storage-s3")]
 pub mod s3_container;
 pub mod scripted_endpoint;
+pub mod shared_container;
 pub mod silent_endpoint;
 pub mod storage_wrapper;
 pub mod stored_run;

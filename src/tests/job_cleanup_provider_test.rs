@@ -537,45 +537,45 @@ mod on_s3 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_workers_report_each_started_iteration_once_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_report_each_started_iteration_once(&S3ProviderHarness::start().await?).await
+        run_concurrent_workers_report_each_started_iteration_once(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn startup_reconciliation_trims_tail_left_by_earlier_run_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_startup_reconciliation_trims_tail_left_by_earlier_run(&S3ProviderHarness::start().await?).await
+        run_startup_reconciliation_trims_tail_left_by_earlier_run(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn list_outdated_iterations_pages_through_whole_tail_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_list_outdated_iterations_pages_through_whole_tail(&S3ProviderHarness::start().await?).await
+        run_list_outdated_iterations_pages_through_whole_tail(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn list_outdated_iterations_ignores_states_of_another_codec_on_s3() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_list_outdated_iterations_ignores_states_of_another_codec(&S3ProviderHarness::start().await?).await
+        run_list_outdated_iterations_ignores_states_of_another_codec(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn repeated_delete_iterations_succeeds_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_repeated_delete_iterations_succeeds(&S3ProviderHarness::start().await?).await
+        run_repeated_delete_iterations_succeeds(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn repeated_delete_of_absent_iterations_succeeds_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_repeated_delete_of_absent_iterations_succeeds(&S3ProviderHarness::start().await?).await
+        run_repeated_delete_of_absent_iterations_succeeds(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn a_repeated_delete_is_recorded_as_a_delete_that_succeeded_on_s3() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_a_repeated_delete_is_recorded_as_a_delete_that_succeeded(&S3ProviderHarness::start().await?).await
+        run_a_repeated_delete_is_recorded_as_a_delete_that_succeeded(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
@@ -583,7 +583,7 @@ mod on_s3 {
     {
         crate::tests::common::init_tracing();
         run_restarted_manager_continues_iterations_after_cleanup(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
             JobStateCodecKind::Json,
         )
         .await
@@ -594,7 +594,7 @@ mod on_s3 {
     {
         crate::tests::common::init_tracing();
         run_restarted_manager_continues_iterations_after_cleanup(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
             JobStateCodecKind::Cbor,
         )
         .await
@@ -618,46 +618,46 @@ mod on_azure {
     async fn concurrent_workers_report_each_started_iteration_once_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_report_each_started_iteration_once(&AzureProviderHarness::start().await?).await
+        run_concurrent_workers_report_each_started_iteration_once(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn startup_reconciliation_trims_tail_left_by_earlier_run_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_startup_reconciliation_trims_tail_left_by_earlier_run(&AzureProviderHarness::start().await?).await
+        run_startup_reconciliation_trims_tail_left_by_earlier_run(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn list_outdated_iterations_pages_through_whole_tail_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_list_outdated_iterations_pages_through_whole_tail(&AzureProviderHarness::start().await?).await
+        run_list_outdated_iterations_pages_through_whole_tail(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn list_outdated_iterations_ignores_states_of_another_codec_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_list_outdated_iterations_ignores_states_of_another_codec(&AzureProviderHarness::start().await?).await
+        run_list_outdated_iterations_ignores_states_of_another_codec(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn repeated_delete_iterations_succeeds_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_repeated_delete_iterations_succeeds(&AzureProviderHarness::start().await?).await
+        run_repeated_delete_iterations_succeeds(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn repeated_delete_of_absent_iterations_succeeds_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_repeated_delete_of_absent_iterations_succeeds(&AzureProviderHarness::start().await?).await
+        run_repeated_delete_of_absent_iterations_succeeds(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn a_repeated_delete_is_recorded_as_a_delete_that_succeeded_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_repeated_delete_is_recorded_as_a_delete_that_succeeded(&AzureProviderHarness::start().await?).await
+        run_a_repeated_delete_is_recorded_as_a_delete_that_succeeded(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
@@ -665,7 +665,7 @@ mod on_azure {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_restarted_manager_continues_iterations_after_cleanup(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             JobStateCodecKind::Json,
         )
         .await
@@ -676,7 +676,7 @@ mod on_azure {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_restarted_manager_continues_iterations_after_cleanup(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             JobStateCodecKind::Cbor,
         )
         .await
@@ -699,45 +699,45 @@ mod on_gcs {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_workers_report_each_started_iteration_once_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_report_each_started_iteration_once(&GcsProviderHarness::start().await?).await
+        run_concurrent_workers_report_each_started_iteration_once(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn startup_reconciliation_trims_tail_left_by_earlier_run_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_startup_reconciliation_trims_tail_left_by_earlier_run(&GcsProviderHarness::start().await?).await
+        run_startup_reconciliation_trims_tail_left_by_earlier_run(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn list_outdated_iterations_pages_through_whole_tail_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_list_outdated_iterations_pages_through_whole_tail(&GcsProviderHarness::start().await?).await
+        run_list_outdated_iterations_pages_through_whole_tail(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn list_outdated_iterations_ignores_states_of_another_codec_on_gcs() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_list_outdated_iterations_ignores_states_of_another_codec(&GcsProviderHarness::start().await?).await
+        run_list_outdated_iterations_ignores_states_of_another_codec(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn repeated_delete_iterations_succeeds_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_repeated_delete_iterations_succeeds(&GcsProviderHarness::start().await?).await
+        run_repeated_delete_iterations_succeeds(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn repeated_delete_of_absent_iterations_succeeds_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_repeated_delete_of_absent_iterations_succeeds(&GcsProviderHarness::start().await?).await
+        run_repeated_delete_of_absent_iterations_succeeds(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
     async fn a_repeated_delete_is_recorded_as_a_delete_that_succeeded_on_gcs() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_a_repeated_delete_is_recorded_as_a_delete_that_succeeded(&GcsProviderHarness::start().await?).await
+        run_a_repeated_delete_is_recorded_as_a_delete_that_succeeded(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test]
@@ -745,7 +745,7 @@ mod on_gcs {
     {
         crate::tests::common::init_tracing();
         run_restarted_manager_continues_iterations_after_cleanup(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             JobStateCodecKind::Json,
         )
         .await
@@ -756,7 +756,7 @@ mod on_gcs {
     {
         crate::tests::common::init_tracing();
         run_restarted_manager_continues_iterations_after_cleanup(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             JobStateCodecKind::Cbor,
         )
         .await

@@ -221,13 +221,13 @@ mod on_s3 {
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_json_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_simple_job_execution(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_cbor_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&S3ProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_simple_job_execution(&S3ProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }
 
@@ -240,13 +240,13 @@ mod on_azure {
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_json_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_simple_job_execution(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_cbor_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&AzureProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_simple_job_execution(&AzureProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }
 
@@ -259,12 +259,12 @@ mod on_gcs {
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_json_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_simple_job_execution(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_cbor_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&GcsProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_simple_job_execution(&GcsProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }

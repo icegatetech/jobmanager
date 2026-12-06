@@ -1,10 +1,13 @@
-//! One provider, started for a test: the backend under test, and a probe that reads the same
-//! container without going through it.
+//! One provider for a test: the backend under test, and a probe that reads the same container
+//! without going through it. The store is the one the whole test binary shares; the container or
+//! bucket in it is the test's own.
 //!
 //! The trait exists because every integration test that reaches a real store is owed by every
 //! provider, and a second copy of one per provider is what drifts apart.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -16,9 +19,22 @@ use crate::storage::reader::JobStateReader;
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, Storage};
 
-/// Container or bucket every harness keeps its state objects in. One per provider is enough:
-/// harnesses own their container, so two tests never share a store.
-const PERIMETER_CONTAINER_NAME: &str = "provider-perimeter";
+/// Start of the name of the container or bucket a harness keeps its state objects in.
+const PERIMETER_CONTAINER_NAME_PREFIX: &str = "provider-perimeter";
+
+/// Number the next harness puts after [`PERIMETER_CONTAINER_NAME_PREFIX`].
+static NEXT_PERIMETER_NUMBER: AtomicU64 = AtomicU64::new(1);
+
+/// Name of a container or bucket no other harness of this process keeps its state in.
+///
+/// A harness may borrow a store the whole test binary shares, so a container of its own is what
+/// keeps one case from reading what another wrote - whatever state prefixes and job codes the two
+/// chose. Serves `S3ProviderHarness`, `AzureProviderHarness` and `GcsProviderHarness`.
+fn allocate_perimeter_container_name() -> String {
+    let number = NEXT_PERIMETER_NUMBER.fetch_add(1, Ordering::Relaxed);
+
+    format!("{PERIMETER_CONTAINER_NAME_PREFIX}-{number}")
+}
 
 /// What a test asks a provider for.
 ///
@@ -77,9 +93,9 @@ impl ProviderStorageRequest {
         self
     }
 
-    /// Container the request names, the harness's own unless the case asked for another.
-    fn container_name(&self) -> &str {
-        self.container_name.as_deref().unwrap_or(PERIMETER_CONTAINER_NAME)
+    /// Container the request names: `harness_container_name` unless the case asked for another.
+    fn pick_container_name<'a>(&'a self, harness_container_name: &'a str) -> &'a str {
+        self.container_name.as_deref().unwrap_or(harness_container_name)
     }
 }
 
@@ -151,8 +167,9 @@ mod s3 {
 
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
+    use tokio::sync::OnceCell;
 
-    use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
+    use super::{ProviderHarness, ProviderStorageRequest, allocate_perimeter_container_name};
     use crate::execution::builder::JobsManagerBuilder;
     use crate::storage::Storage;
     use crate::storage::backend::Backend;
@@ -160,28 +177,38 @@ mod s3 {
     use crate::storage::s3::{S3Backend, S3Config};
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::s3_container::S3TestContainer;
+    use crate::tests::common::shared_container::SharedContainer;
 
     /// Region the test store is addressed with; an S3-compatible store ignores it, but the SDK
     /// requires one.
     const PERIMETER_REGION: &str = "us-east-1";
 
-    /// An S3-compatible store started for a test, torn down with the harness.
+    /// The S3-compatible store of the whole test binary, started by the first case that asks for it.
+    static SHARED_CONTAINER: OnceCell<SharedContainer<S3TestContainer>> = OnceCell::const_new();
+
+    /// The S3-compatible store of the whole test binary, with a bucket of the test's own.
     pub struct S3ProviderHarness {
-        container: S3TestContainer,
+        container: Arc<S3TestContainer>,
+        /// Container or bucket of this harness alone; see [`allocate_perimeter_container_name`].
+        container_name: String,
         probe: aws_sdk_s3::Client,
     }
 
     impl S3ProviderHarness {
-        /// Starts the store the perimeter runs against and builds the probe that reads it.
+        /// Borrows the store of the whole test binary, with a bucket of the test's own; see [`SharedContainer`].
         ///
         /// # Errors
         ///
         /// Returns an error when the container does not start or become reachable.
-        pub async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-            let container = S3TestContainer::start().await?;
+        pub async fn shared() -> Result<Self, Box<dyn std::error::Error>> {
+            let container = SharedContainer::borrow_container(&SHARED_CONTAINER, S3TestContainer::start).await?;
             let probe = build_probe(&container).await;
 
-            Ok(Self { container, probe })
+            Ok(Self {
+                container,
+                container_name: allocate_perimeter_container_name(),
+                probe,
+            })
         }
 
         /// Configuration of the backend under test, shared by everything the harness builds from
@@ -190,7 +217,7 @@ mod s3 {
             &self,
             request: &ProviderStorageRequest,
         ) -> Result<S3Config, crate::core::error::Error> {
-            let mut config = S3Config::new(request.container_name(), PERIMETER_REGION)
+            let mut config = S3Config::new(request.pick_container_name(&self.container_name), PERIMETER_REGION)
                 .with_endpoint(self.container.endpoint())
                 .with_static_credentials(self.container.username(), self.container.password(), None)
                 .with_state_prefix(&request.state_prefix)
@@ -254,7 +281,7 @@ mod s3 {
         }
 
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
-            builder.s3(S3Config::new(PERIMETER_CONTAINER_NAME, PERIMETER_REGION)
+            builder.s3(S3Config::new(&self.container_name, PERIMETER_REGION)
                 .with_endpoint(self.container.endpoint())
                 .with_static_credentials(self.container.username(), self.container.password(), None)
                 .with_state_prefix(state_prefix)
@@ -269,7 +296,7 @@ mod s3 {
                 let listed = self
                     .probe
                     .list_objects_v2()
-                    .bucket(PERIMETER_CONTAINER_NAME)
+                    .bucket(&self.container_name)
                     .prefix(state_prefix)
                     .set_continuation_token(continuation_token)
                     .send()
@@ -288,7 +315,7 @@ mod s3 {
         }
 
         async fn read_state_object(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-            let object = self.probe.get_object().bucket(PERIMETER_CONTAINER_NAME).key(key).send().await?;
+            let object = self.probe.get_object().bucket(&self.container_name).key(key).send().await?;
 
             Ok(object.body.collect().await?.into_bytes().to_vec())
         }
@@ -297,13 +324,7 @@ mod s3 {
             &self,
             key: &str,
         ) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
-            let head = self
-                .probe
-                .head_object()
-                .bucket(PERIMETER_CONTAINER_NAME)
-                .key(key)
-                .send()
-                .await?;
+            let head = self.probe.head_object().bucket(&self.container_name).key(key).send().await?;
             let last_modified = head
                 .last_modified()
                 .ok_or_else(|| format!("the store named no last-modified time for {key}"))?;
@@ -326,7 +347,7 @@ mod s3 {
         async fn write_state_object(&self, key: &str, body: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
             self.probe
                 .put_object()
-                .bucket(PERIMETER_CONTAINER_NAME)
+                .bucket(&self.container_name)
                 .key(key)
                 .body(aws_sdk_s3::primitives::ByteStream::from(body))
                 .send()
@@ -336,12 +357,7 @@ mod s3 {
         }
 
         async fn delete_state_object(&self, key: &str) -> Result<(), Box<dyn std::error::Error>> {
-            self.probe
-                .delete_object()
-                .bucket(PERIMETER_CONTAINER_NAME)
-                .key(key)
-                .send()
-                .await?;
+            self.probe.delete_object().bucket(&self.container_name).key(key).send().await?;
 
             Ok(())
         }
@@ -370,8 +386,9 @@ mod azure {
     use azure_storage_blob::models::{BlobClientGetPropertiesResultHeaders, BlobContainerClientListBlobsOptions};
     use chrono::{DateTime, Utc};
     use futures_util::TryStreamExt;
+    use tokio::sync::OnceCell;
 
-    use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
+    use super::{ProviderHarness, ProviderStorageRequest, allocate_perimeter_container_name};
     use crate::execution::builder::JobsManagerBuilder;
     use crate::storage::Storage;
     use crate::storage::azure::{AzureBackend, AzureConfig};
@@ -379,10 +396,17 @@ mod azure {
     use crate::storage::reader::JobStateReader;
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::azure_container::AzureTestContainer;
+    use crate::tests::common::shared_container::SharedContainer;
 
-    /// An Azure Blob Storage emulator started for a test, torn down with the harness.
+    /// The Azure Blob Storage emulator of the whole test binary, started by the first case that
+    /// asks for it.
+    static SHARED_CONTAINER: OnceCell<SharedContainer<AzureTestContainer>> = OnceCell::const_new();
+
+    /// The Azure Blob Storage emulator of the whole test binary, with a container of the test's own.
     pub struct AzureProviderHarness {
-        container: AzureTestContainer,
+        container: Arc<AzureTestContainer>,
+        /// Container or bucket of this harness alone; see [`allocate_perimeter_container_name`].
+        container_name: String,
         /// Client belonging to the test, so what the backend stored is read without going through
         /// it. What it does not share with the backend is the key layout and the `Storage`
         /// implementation, which is what the assertions are about.
@@ -390,17 +414,22 @@ mod azure {
     }
 
     impl AzureProviderHarness {
-        /// Starts the emulator the perimeter runs against and builds the probe that reads it.
+        /// Borrows the emulator of the whole test binary, with a container of the test's own; see [`SharedContainer`].
         ///
         /// # Errors
         ///
         /// Returns an error when the container does not start or become reachable, or when the
         /// probe cannot be built against it.
-        pub async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-            let container = AzureTestContainer::start().await?;
-            let probe = container.build_container_client(PERIMETER_CONTAINER_NAME)?;
+        pub async fn shared() -> Result<Self, Box<dyn std::error::Error>> {
+            let container = SharedContainer::borrow_container(&SHARED_CONTAINER, AzureTestContainer::start).await?;
+            let container_name = allocate_perimeter_container_name();
+            let probe = container.build_container_client(&container_name)?;
 
-            Ok(Self { container, probe })
+            Ok(Self {
+                container,
+                container_name,
+                probe,
+            })
         }
 
         /// Configuration of the backend under test, shared by everything the harness builds from
@@ -413,7 +442,7 @@ mod azure {
                 self.container.endpoint(),
                 AzureTestContainer::account(),
                 AzureTestContainer::account_key(),
-                request.container_name(),
+                request.pick_container_name(&self.container_name),
             )
             .with_state_prefix(&request.state_prefix)
             .with_job_state_codec(request.codec);
@@ -463,7 +492,7 @@ mod azure {
                     self.container.endpoint(),
                     AzureTestContainer::account(),
                     AzureTestContainer::account_key(),
-                    PERIMETER_CONTAINER_NAME,
+                    &self.container_name,
                 )
                 .with_state_prefix(state_prefix)
                 .with_job_state_codec(JobStateCodecKind::Json),
@@ -545,8 +574,9 @@ mod gcs {
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
     use serde::Deserialize;
+    use tokio::sync::OnceCell;
 
-    use super::{PERIMETER_CONTAINER_NAME, ProviderHarness, ProviderStorageRequest};
+    use super::{ProviderHarness, ProviderStorageRequest, allocate_perimeter_container_name};
     use crate::execution::builder::JobsManagerBuilder;
     use crate::storage::Storage;
     use crate::storage::backend::Backend;
@@ -554,29 +584,37 @@ mod gcs {
     use crate::storage::reader::JobStateReader;
     use crate::storage::state_codec::JobStateCodecKind;
     use crate::tests::common::gcs_container::GcsTestContainer;
+    use crate::tests::common::shared_container::SharedContainer;
 
     /// Project the perimeter's bucket is created under. The emulator accepts any name; the service
     /// would check it.
     const PERIMETER_PROJECT_ID: &str = "jobmanager-perimeter";
 
-    /// A Google Cloud Storage emulator started for a test, torn down with the harness.
+    /// The Google Cloud Storage emulator of the whole test binary, started by the first case that
+    /// asks for it.
+    static SHARED_CONTAINER: OnceCell<SharedContainer<GcsTestContainer>> = OnceCell::const_new();
+
+    /// The Google Cloud Storage emulator of the whole test binary, with a bucket of the test's own.
     pub struct GcsProviderHarness {
-        container: GcsTestContainer,
+        container: Arc<GcsTestContainer>,
+        /// Container or bucket of this harness alone; see [`allocate_perimeter_container_name`].
+        container_name: String,
         probe: reqwest::Client,
     }
 
     impl GcsProviderHarness {
-        /// Starts the emulator the perimeter runs against and builds the probe that reads it.
+        /// Borrows the emulator of the whole test binary, with a bucket of the test's own; see [`SharedContainer`].
         ///
         /// # Errors
         ///
         /// Returns an error when the container does not start or become reachable, or when the
         /// probe cannot be built.
-        pub async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-            let container = GcsTestContainer::start().await?;
+        pub async fn shared() -> Result<Self, Box<dyn std::error::Error>> {
+            let container = SharedContainer::borrow_container(&SHARED_CONTAINER, GcsTestContainer::start).await?;
 
             Ok(Self {
                 container,
+                container_name: allocate_perimeter_container_name(),
                 probe: reqwest::Client::builder().build()?,
             })
         }
@@ -589,7 +627,7 @@ mod gcs {
         ) -> Result<GcsConfig, crate::core::error::Error> {
             let mut config = build_perimeter_config(
                 self.container.endpoint(),
-                request.container_name(),
+                request.pick_container_name(&self.container_name),
                 &request.state_prefix,
                 request.codec,
             );
@@ -675,7 +713,7 @@ mod gcs {
         fn attach_storage(&self, builder: JobsManagerBuilder, state_prefix: &str) -> JobsManagerBuilder {
             builder.gcs(build_perimeter_config(
                 self.container.endpoint(),
-                PERIMETER_CONTAINER_NAME,
+                &self.container_name,
                 state_prefix,
                 JobStateCodecKind::Json,
             ))
@@ -687,8 +725,9 @@ mod gcs {
 
             loop {
                 let mut url = format!(
-                    "{}/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o?prefix={state_prefix}",
-                    self.container.endpoint()
+                    "{}/storage/v1/b/{}/o?prefix={state_prefix}",
+                    self.container.endpoint(),
+                    self.container_name
                 );
                 if let Some(page_token) = &page_token {
                     url.push_str("&pageToken=");
@@ -713,8 +752,9 @@ mod gcs {
             // `/` in an object name is escaped in the path segment; state keys carry nothing else
             // that needs it.
             let url = format!(
-                "{}/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o/{}?alt=media",
+                "{}/storage/v1/b/{}/o/{}?alt=media",
                 self.container.endpoint(),
+                self.container_name,
                 key.replace('/', "%2F")
             );
 
@@ -726,8 +766,9 @@ mod gcs {
             key: &str,
         ) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
             let url = format!(
-                "{}/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o/{}",
+                "{}/storage/v1/b/{}/o/{}",
                 self.container.endpoint(),
+                self.container_name,
                 key.replace('/', "%2F")
             );
             let metadata: ProbeObjectMetadata = self.probe.get(url).send().await?.error_for_status()?.json().await?;
@@ -746,8 +787,9 @@ mod gcs {
 
         async fn write_state_object(&self, key: &str, body: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
             let url = format!(
-                "{}/upload/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o?uploadType=media&name={}",
+                "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
                 self.container.endpoint(),
+                self.container_name,
                 key.replace('/', "%2F")
             );
 
@@ -757,8 +799,9 @@ mod gcs {
 
         async fn delete_state_object(&self, key: &str) -> Result<(), Box<dyn std::error::Error>> {
             let url = format!(
-                "{}/storage/v1/b/{PERIMETER_CONTAINER_NAME}/o/{}",
+                "{}/storage/v1/b/{}/o/{}",
                 self.container.endpoint(),
+                self.container_name,
                 key.replace('/', "%2F")
             );
 
