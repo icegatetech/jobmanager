@@ -156,7 +156,8 @@ pub(crate) trait Backend: Send + Sync {
     /// # Errors
     ///
     /// Returns [`StorageError::NotFound`](crate::storage::StorageError::NotFound) when no object is
-    /// stored under `key`.
+    /// stored under `key`, and
+    /// `StorageError::ContainerNotFound` where the provider names the container itself as missing.
     async fn get_object(
         &self,
         key: &str,

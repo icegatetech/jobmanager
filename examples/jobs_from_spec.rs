@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
 
 /// Scans whichever table its input names.
 async fn scan_table(ctx: TaskContext) -> TaskResult {
-    let table = String::from_utf8_lossy(ctx.input()).to_string();
+    let table = String::from_utf8_lossy(ctx.task().get_input()).to_string();
     tokio::time::sleep(Duration::from_millis(100)).await;
     tracing::info!(%table, "scanned table");
     Ok(().into())

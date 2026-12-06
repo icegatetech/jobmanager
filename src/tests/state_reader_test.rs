@@ -20,17 +20,18 @@ use super::common::counting_metrics::CountingMetrics;
 use super::common::provider_harness::{ProviderHarness, ProviderStorageRequest};
 use super::common::stored_run::{
     CODECS, StartNamingHook, build_job_definition, build_reader, build_state_prefix, read_newest_iteration, start_pool,
-    start_pool_with_start_baggage,
+    start_pool_with_task_hook,
 };
 use super::common::waiting::wait_until;
 use super::common::{UnusedJobRegistry, persist_completed_iterations};
 use crate::core::baggage::Baggage;
 use crate::core::error::Error;
 use crate::core::job::{JobCode, JobDefinition, JobDefinitionId, JobStatus, TaskLimits};
-use crate::core::task::{DependencyTolerance, TaskCode, TaskCondition, TaskDefinition, TaskRef, TaskRetry, TaskStatus};
+use crate::core::task::{DependencyTolerance, TaskCode, TaskDefinition, TaskRef, TaskRetry, TaskStatus};
 use crate::execution::executor::{TaskOutcome, task_fn};
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::storage::Storage;
+use crate::storage::reader::TaskCondition;
 use crate::storage::reader::{IterationListing, JobListing};
 use crate::storage::state_codec::JobStateCodecKind;
 
@@ -191,12 +192,11 @@ async fn run_reader_reads_a_completed_run_with_its_tasks(
         let now = Utc::now();
         let mut tasks = run
             .tasks()
-            .iter()
             .map(|task| {
                 (
                     task.code().as_str(),
                     task.status().clone(),
-                    task.condition(now),
+                    run.condition(task.id(), now),
                     task.output(),
                 )
             })
@@ -205,8 +205,18 @@ async fn run_reader_reads_a_completed_run_with_its_tasks(
         assert_eq!(
             tasks,
             vec![
-                ("first", TaskStatus::Completed, TaskCondition::Completed, TASK_OUTPUT),
-                ("second", TaskStatus::Completed, TaskCondition::Completed, TASK_OUTPUT),
+                (
+                    "first",
+                    TaskStatus::Completed,
+                    Some(TaskCondition::Completed),
+                    TASK_OUTPUT
+                ),
+                (
+                    "second",
+                    TaskStatus::Completed,
+                    Some(TaskCondition::Completed),
+                    TASK_OUTPUT
+                ),
             ],
             "{} {codec:?}",
             harness.provider_name()
@@ -223,7 +233,9 @@ async fn run_reader_returns_definition_baggage_merged_under_execution_baggage(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let job_code = JobCode::new("baggage_job");
     let executor = task_fn(|ctx| async move {
-        ctx.set_baggage("k", "execution")?;
+        let mut execution_baggage = Baggage::new();
+        execution_baggage.insert("k", "execution")?;
+        ctx.extend_task_baggage(execution_baggage)?;
         Ok(TaskOutcome::Completed(TASK_OUTPUT.to_vec()))
     });
     let mut definition_baggage = Baggage::new();
@@ -247,11 +259,12 @@ async fn run_reader_returns_definition_baggage_merged_under_execution_baggage(
 
         let run = read_newest_iteration(&reader, &job_code).await?;
 
-        let [task] = run.tasks() else {
+        let tasks = run.tasks().collect::<Vec<_>>();
+        let [task] = tasks.as_slice() else {
             return Err(format!(
                 "{} {codec:?}: one task is stored, read {:?}",
                 harness.provider_name(),
-                run.tasks()
+                tasks
             )
             .into());
         };
@@ -306,7 +319,7 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
                         .with_dependencies(vec![TaskRef::initial(definition_id, 0)])
                         .with_dependency_tolerance(tolerance),
                     task_fn(|ctx| async move {
-                        ctx.job().fail_task(ctx.id(), FINAL_REFUSAL_REASON, TaskRetry::Never)?;
+                        ctx.job().fail_task(ctx.task().id(), FINAL_REFUSAL_REASON, TaskRetry::Never)?;
                         Ok(TaskOutcome::Deferred)
                     }),
                 ),
@@ -316,7 +329,7 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
             TaskLimits::default(),
         )?
         .with_max_iterations(1)?;
-        let mut manager_env = start_pool_with_start_baggage(
+        let mut manager_env = start_pool_with_task_hook(
             harness,
             &state_prefix,
             codec,
@@ -338,17 +351,19 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
         );
         assert!(run.running_at().is_some(), "{context}");
         assert!(run.completed_at().is_some(), "{context}");
+        let tasks = run.tasks().collect::<Vec<_>>();
         let (Some(upstream), Some(downstream)) = (
-            run.tasks().iter().find(|task| task.code().as_str() == "upstream"),
-            run.tasks().iter().find(|task| task.code().as_str() == "downstream"),
+            tasks.iter().find(|task| task.code().as_str() == "upstream"),
+            tasks.iter().find(|task| task.code().as_str() == "downstream"),
         ) else {
-            return Err(format!("{context}: both planned tasks are stored, read {:?}", run.tasks()).into());
+            return Err(format!("{context}: both planned tasks are stored, read {tasks:?}").into());
         };
         let worker_id = run.updated_by();
         let now = Utc::now();
 
         assert_eq!(upstream.status(), &TaskStatus::Completed, "{context}");
-        assert_eq!(upstream.condition(now), TaskCondition::Completed, "{context}");
+        let upstream_condition = run.condition(upstream.id(), now);
+        assert_eq!(upstream_condition, Some(TaskCondition::Completed), "{context}");
         assert_eq!(upstream.attempt(), 1, "{context}");
         assert_eq!(upstream.max_attempts(), 4, "{context}");
         assert_eq!(upstream.retry(), TaskRetry::WhileBudgetLasts, "{context}");
@@ -386,7 +401,11 @@ async fn run_reader_reads_back_every_setting_a_task_was_defined_with(
 
         assert_ne!(downstream.id(), upstream.id(), "{context}");
         assert_eq!(downstream.status(), &TaskStatus::Failed, "{context}");
-        assert_eq!(downstream.condition(now), TaskCondition::FailedForGood, "{context}");
+        assert_eq!(
+            run.condition(downstream.id(), now),
+            Some(TaskCondition::FailedForGood),
+            "{context}"
+        );
         assert_eq!(downstream.attempt(), 1, "{context}");
         assert_eq!(downstream.max_attempts(), 6, "{context}");
         assert_eq!(downstream.retry(), TaskRetry::Never, "{context}");
@@ -472,8 +491,9 @@ async fn run_reader_reports_a_retrying_task(harness: &dyn ProviderHarness) -> Re
 
         let run = read_newest_iteration(&reader, &job_code).await?;
 
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             task.status(),
@@ -483,8 +503,8 @@ async fn run_reader_reports_a_retrying_task(harness: &dyn ProviderHarness) -> Re
         );
         assert_eq!(task.attempt(), 1, "{} {codec:?}", harness.provider_name());
         assert_eq!(
-            task.condition(Utc::now()),
-            TaskCondition::RetryPending { attempts_left: 2 },
+            run.condition(task.id(), Utc::now()),
+            Some(TaskCondition::RetryPending { attempts_left: 2 }),
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -499,20 +519,22 @@ async fn run_reader_reports_a_retrying_task(harness: &dyn ProviderHarness) -> Re
     Ok(())
 }
 
-/// A task whose executor holds it reads as running up to its deadline and as a lease any worker may
-/// take over past it. The read is made while the executor still holds the task, so the state is the
-/// one its start stored; the verdict is judged at moments the case names, since a verdict reads no
-/// clock.
-async fn run_reader_reports_an_expired_lease(harness: &dyn ProviderHarness) -> Result<(), Box<dyn std::error::Error>> {
-    let job_code = JobCode::new("expired_lease_job");
+/// A task whose executor holds it reads as running up to its deadline and, past it, as deadline
+/// expired, which any worker may take over. The read is made while the executor still holds the
+/// task, so the state is the one its start stored; the verdict is judged at moments the case names,
+/// since a verdict reads no clock.
+async fn run_reader_reports_an_expired_deadline(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("expired_deadline_job");
     for codec in CODECS {
-        let state_prefix = build_state_prefix("expired-lease", codec);
+        let state_prefix = build_state_prefix("expired-deadline", codec);
         let has_started = Arc::new(AtomicBool::new(false));
         let release = Arc::new(Notify::new());
         let has_started_for_executor = Arc::clone(&has_started);
         let release_for_executor = Arc::clone(&release);
         // Ignores its token on purpose: an executor that outlives its deadline is what leaves a
-        // started task behind a lease that has run out.
+        // started task behind a deadline that has passed.
         let executor = task_fn(move |_ctx| {
             let has_started = Arc::clone(&has_started_for_executor);
             let release = Arc::clone(&release_for_executor);
@@ -539,8 +561,9 @@ async fn run_reader_reports_an_expired_lease(harness: &dyn ProviderHarness) -> R
         manager_env.stop().await;
         let run = read_result?;
 
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             task.status(),
@@ -560,14 +583,14 @@ async fn run_reader_reports_an_expired_lease(harness: &dyn ProviderHarness) -> R
             )
         })?;
         assert_eq!(
-            task.condition(deadline_at),
-            TaskCondition::Running,
+            run.condition(task.id(), deadline_at),
+            Some(TaskCondition::Running),
             "{} {codec:?}: a deadline still holds at the instant it names",
             harness.provider_name()
         );
         assert_eq!(
-            task.condition(deadline_at + TimeDelta::milliseconds(1)),
-            TaskCondition::LeaseExpired,
+            run.condition(task.id(), deadline_at + TimeDelta::milliseconds(1)),
+            Some(TaskCondition::DeadlineExpired),
             "{} {codec:?}",
             harness.provider_name()
         );
@@ -880,7 +903,7 @@ mod on_s3 {
         run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
         run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
-        run_reader_reports_an_expired_lease, run_reader_returns_definition_baggage_merged_under_execution_baggage,
+        run_reader_reports_an_expired_deadline, run_reader_returns_definition_baggage_merged_under_execution_baggage,
     };
     use crate::tests::common::provider_harness::S3ProviderHarness;
 
@@ -935,9 +958,9 @@ mod on_s3 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reader_reports_an_expired_lease_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+    async fn reader_reports_an_expired_deadline_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_an_expired_lease(&S3ProviderHarness::start().await?).await
+        run_reader_reports_an_expired_deadline(&S3ProviderHarness::start().await?).await
     }
 
     #[tokio::test]
@@ -974,7 +997,7 @@ mod on_azure {
         run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
         run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
-        run_reader_reports_an_expired_lease, run_reader_returns_definition_baggage_merged_under_execution_baggage,
+        run_reader_reports_an_expired_deadline, run_reader_returns_definition_baggage_merged_under_execution_baggage,
     };
     use crate::tests::common::provider_harness::AzureProviderHarness;
 
@@ -1031,9 +1054,9 @@ mod on_azure {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reader_reports_an_expired_lease_on_azure() -> Result<(), Box<dyn std::error::Error>> {
+    async fn reader_reports_an_expired_deadline_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_an_expired_lease(&AzureProviderHarness::start().await?).await
+        run_reader_reports_an_expired_deadline(&AzureProviderHarness::start().await?).await
     }
 
     #[tokio::test]
@@ -1071,7 +1094,7 @@ mod on_gcs {
         run_reader_lists_every_job_with_its_iterations, run_reader_never_writes,
         run_reader_reads_a_completed_run_with_its_tasks, run_reader_reads_back_every_setting_a_task_was_defined_with,
         run_reader_refuses_a_missing_bucket_and_creates_none, run_reader_reports_a_retrying_task,
-        run_reader_reports_an_expired_lease, run_reader_returns_definition_baggage_merged_under_execution_baggage,
+        run_reader_reports_an_expired_deadline, run_reader_returns_definition_baggage_merged_under_execution_baggage,
     };
     use crate::tests::common::provider_harness::GcsProviderHarness;
 
@@ -1127,9 +1150,9 @@ mod on_gcs {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reader_reports_an_expired_lease_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+    async fn reader_reports_an_expired_deadline_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_reader_reports_an_expired_lease(&GcsProviderHarness::start().await?).await
+        run_reader_reports_an_expired_deadline(&GcsProviderHarness::start().await?).await
     }
 
     #[tokio::test]

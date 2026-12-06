@@ -192,6 +192,20 @@ mod tests {
         assert!(!Error::Cancelled.is_retryable());
         assert!(!Error::Other("x".into()).is_retryable());
         assert!(!Error::TaskExecution(Box::new(ForeignError)).is_retryable());
+        assert!(!Error::Baggage(BaggageError::TooLarge { bytes: 2049 }).is_retryable());
+    }
+
+    /// An executor told its entries pass a limit learns which limit, not only a message.
+    ///
+    /// Checked by breaking it: converting `JobError::Baggage` into `Error::Other`.
+    #[test]
+    fn a_baggage_refusal_of_the_domain_keeps_its_limit_in_the_public_error() {
+        let error = Error::from(JobError::Baggage(BaggageError::TooLarge { bytes: 2049 }));
+
+        assert!(
+            matches!(error, Error::Baggage(BaggageError::TooLarge { bytes: 2049 })),
+            "got: {error:?}"
+        );
     }
 
     /// The boxed cause must survive the conversion into the internal error, not be flattened to a

@@ -16,8 +16,8 @@ use crate::core::task::{Task, TaskCode, TaskResolution, TaskRetry};
 use crate::execution::executor::{TaskOutcome, TaskResult};
 use crate::execution::job_cleaner::JobIterationStarted;
 use crate::execution::job_handle::{JobHandle, JobHandleImpl, JobHandleState};
-use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 use crate::execution::task_context::TaskContext;
+use crate::execution::task_hook::{TaskHook, TaskStartContext};
 use crate::infra::metrics::MetricsSink;
 use crate::infra::retrier::{Retrier, RetrierConfig, RetryStep};
 use crate::storage::{Storage, StorageError};
@@ -33,6 +33,25 @@ enum SaveOutcome {
     /// Another worker got there first, so this worker's state was dropped rather than written.
     JobStolen,
     TaskStolen,
+}
+
+/// What became of a start that never reached its executor, recorded as the `outcome` of its
+/// execution span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnexecutedStartOutcome {
+    /// The start was never written: another worker won it, or the hook panicked before the write.
+    Lost,
+    /// The save of the start ended in an error: its write may have landed, and the worker cannot tell.
+    Unconfirmed,
+}
+
+impl UnexecutedStartOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lost => "start_lost",
+            Self::Unconfirmed => "start_unconfirmed",
+        }
+    }
 }
 
 enum MergeDecision {
@@ -84,7 +103,7 @@ pub(crate) struct WorkerContext {
     pub(crate) metrics: Arc<dyn MetricsSink>,
     pub(crate) iteration_notifier: Option<mpsc::Sender<JobIterationStarted>>,
     pub(crate) finished_iterations: Arc<dyn FinishedIterationSink>,
-    pub(crate) start_baggage: Option<Arc<dyn TaskStartBaggage>>,
+    pub(crate) task_hook: Option<Arc<dyn TaskHook>>,
 }
 
 /// A task whose start [`Worker::start_task`] wrote, together with the state that write stored and
@@ -189,7 +208,7 @@ pub(crate) struct Worker {
     metrics: Arc<dyn MetricsSink>,
     iteration_notifier: Option<mpsc::Sender<JobIterationStarted>>,
     finished_iterations: Arc<dyn FinishedIterationSink>,
-    start_baggage: Option<Arc<dyn TaskStartBaggage>>,
+    task_hook: Option<Arc<dyn TaskHook>>,
     // TODO(med): combine metrics, iteration_notifier, finished_iterations so that the worker simply publishes the event, and subscribers process the event themselves.
 }
 
@@ -202,7 +221,7 @@ impl Worker {
             metrics,
             iteration_notifier,
             finished_iterations,
-            start_baggage,
+            task_hook,
         } = context;
 
         Self {
@@ -213,7 +232,7 @@ impl Worker {
             metrics,
             iteration_notifier,
             finished_iterations,
-            start_baggage,
+            task_hook,
         }
     }
 
@@ -460,14 +479,26 @@ impl Worker {
 
         debug!("Task '{}' started", task_id);
 
-        // Created before the start is written, so that the write marking the task started also
-        // carries the start baggage, which the hook collects inside the execution's span.
-        let execution_span = self.build_execution_span(&job, task_id, &task_code);
-        if let Some(start_baggage) = &self.start_baggage {
-            let starting_task = StartingTask::new(&job_code, job.iter_num(), task_id, &task_code, &execution_span);
-            let baggage = execution_span.in_scope(|| start_baggage.collect_start_baggage(&starting_task));
-            job.record_task_start_baggage(&task_id, baggage)?;
-        }
+        // With a hook, created before the start is written, so that the write marking the task
+        // started also carries the start baggage, which the hook collects inside the execution's span.
+        let hook_span = match &self.task_hook {
+            Some(task_hook) => {
+                let execution_span = self.build_execution_span(&job, task_id, &task_code);
+                let start_context =
+                    TaskStartContext::new(&job_code, job.iter_num(), task_id, &task_code, &execution_span);
+                let collected_baggage = execution_span.in_scope(|| {
+                    std::panic::catch_unwind(AssertUnwindSafe(|| task_hook.collect_start_baggage(&start_context)))
+                });
+                // Caught only to mark the span; the pool still answers for the panic.
+                let baggage = collected_baggage.unwrap_or_else(|panic_payload| {
+                    Self::record_start_outcome(Some(&execution_span), UnexecutedStartOutcome::Lost);
+                    std::panic::resume_unwind(panic_payload)
+                });
+                job.record_task_start_baggage(&task_id, baggage)?;
+                Some(execution_span)
+            }
+            None => None,
+        };
 
         let task_id_clone = task_id;
         let worker_id = self.id;
@@ -500,12 +531,15 @@ impl Worker {
                     }
                 }
             })
-            .await?;
+            .await
+            .inspect_err(|_| Self::record_start_outcome(hook_span.as_ref(), UnexecutedStartOutcome::Unconfirmed))?;
 
         if outcome == SaveOutcome::TaskStolen {
             info!("Task was stolen");
+            Self::record_start_outcome(hook_span.as_ref(), UnexecutedStartOutcome::Lost);
             return Ok(TaskStart::LostToAnotherWorker);
         }
+        let execution_span = hook_span.unwrap_or_else(|| self.build_execution_span(&job, task_id, &task_code));
 
         info!("Started processing task '{}' (job iter: {})", task_id, job.iter_num());
 
@@ -533,7 +567,15 @@ impl Worker {
             iter = job.iter_num(),
             task_id = %task_id,
             task_code = %task_code,
+            outcome = tracing::field::Empty,
         )
+    }
+
+    /// Records `outcome` on `execution_span`, which is `None` when no span was built before the write.
+    fn record_start_outcome(execution_span: Option<&Span>, outcome: UnexecutedStartOutcome) {
+        if let Some(execution_span) = execution_span {
+            execution_span.record("outcome", outcome.as_str());
+        }
     }
 
     /// Executes a task whose start [`Self::start_task`] wrote, in the span that start created, and
@@ -1076,7 +1118,9 @@ mod tests {
     use crate::infra::metrics::NoopMetrics;
     use crate::storage::in_memory::InMemoryStorage;
     use crate::tests::common::counting_metrics::CountingMetrics;
-    use crate::tests::common::storage_wrapper::{ContendingStorage, DeadlockPlantingStorage, SaveRefusingStorage};
+    use crate::tests::common::storage_wrapper::{
+        ContendingStorage, DeadlockPlantingStorage, SaveRefusingStorage, StartStealingStorage,
+    };
 
     /// Deadline of the task the tests below run, and so how long its executor waits for the token.
     const CANCELLED_TASK_TIMEOUT: Duration = Duration::from_millis(50);
@@ -1117,7 +1161,7 @@ mod tests {
                 metrics,
                 iteration_notifier: None,
                 finished_iterations: Arc::new(IgnoredIterations),
-                start_baggage: None,
+                task_hook: None,
             },
         ))
     }
@@ -1316,6 +1360,240 @@ mod tests {
         let stored = storage.get_job(&job_code, &cancel_token).await?;
         assert_eq!(stored.iter_num(), 1, "the refused iteration must not be stored");
         assert_eq!(*stored.status(), JobStatus::Completed, "got: {}", stored.status());
+        Ok(())
+    }
+
+    /// Outcome each `execute_task` span was given, by span id - `None` for one given none.
+    #[derive(Clone, Default)]
+    struct ExecutionSpanOutcomes(Arc<Mutex<HashMap<u64, Option<String>>>>);
+
+    impl ExecutionSpanOutcomes {
+        fn list_outcomes(&self) -> Vec<Option<String>> {
+            self.0.lock().values().cloned().collect()
+        }
+    }
+
+    /// Reads the `outcome` field of a span as it is recorded.
+    struct OutcomeVisitor<'a>(&'a mut Option<String>);
+
+    impl tracing::field::Visit for OutcomeVisitor<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "outcome" {
+                *self.0 = Some(value.to_string());
+            }
+        }
+
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ExecutionSpanOutcomes {
+        fn on_new_span(
+            &self,
+            attributes: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attributes.metadata().name() == "execute_task" {
+                let mut outcome = None;
+                attributes.record(&mut OutcomeVisitor(&mut outcome));
+                self.0.lock().insert(id.into_u64(), outcome);
+            }
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if let Some(outcome) = self.0.lock().get_mut(&id.into_u64()) {
+                values.record(&mut OutcomeVisitor(outcome));
+            }
+        }
+    }
+
+    /// Hook that adds nothing, so a start runs its hook path without changing what it writes.
+    struct EmptyBaggageHook;
+
+    impl TaskHook for EmptyBaggageHook {
+        fn collect_start_baggage(&self, _task: &TaskStartContext<'_>) -> crate::core::baggage::Baggage {
+            crate::core::baggage::Baggage::new()
+        }
+    }
+
+    /// The `execute_task` spans a start of a todo task builds when its write is refused, with
+    /// `task_hook` set on the worker. Runs on the current thread, which the recorder is the default
+    /// subscriber of.
+    async fn record_spans_of_a_refused_start(
+        job_code: &str,
+        task_hook: Option<Arc<dyn TaskHook>>,
+    ) -> Result<Vec<Option<String>>, Box<dyn std::error::Error>> {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let outcomes = ExecutionSpanOutcomes::default();
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(outcomes.clone()));
+        let job_def = job_running(
+            job_code,
+            UNCANCELLED_TASK_TIMEOUT,
+            task_fn(|_ctx| async { Ok(TaskOutcome::empty()) }),
+        );
+        let job_code = job_def.code().clone();
+        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::new());
+        let cancel_token = CancellationToken::new();
+        let mut job = Job::new(&job_def, HashMap::new(), Uuid::from_u128(7_301))?;
+        storage.save_job(&mut job, &cancel_token).await?;
+        let refusing_storage = Arc::new(SaveRefusingStorage::new(Arc::clone(&storage)));
+        let worker = Worker::new(
+            Uuid::new_v4(),
+            RetrierConfig::default(),
+            WorkerContext {
+                job_registry: Arc::new(JobRegistry::new(vec![job_def])?),
+                storage: Arc::clone(&refusing_storage) as Arc<dyn Storage>,
+                metrics: Arc::new(NoopMetrics),
+                iteration_notifier: None,
+                finished_iterations: Arc::new(IgnoredIterations),
+                task_hook,
+            },
+        );
+
+        let task_start = start_task_of(&worker, &job_code, &cancel_token).await;
+
+        assert_eq!(
+            refusing_storage.refused_saves(),
+            1,
+            "the start must have reached its write"
+        );
+        assert!(
+            matches!(task_start, TaskStart::Stalled),
+            "a refused start started nothing"
+        );
+        Ok(outcomes.list_outcomes())
+    }
+
+    /// Without a hook nothing needs a span before the start is written, so a start that wrote
+    /// nothing exports no execution nobody ran.
+    ///
+    /// Checked by building the span before the write whatever the hook.
+    #[tokio::test]
+    async fn a_refused_start_without_a_hook_builds_no_execution_span() -> Result<(), Box<dyn std::error::Error>> {
+        let outcomes = record_spans_of_a_refused_start("unhooked_refused_start_job", None).await?;
+
+        assert!(outcomes.is_empty(), "got: {outcomes:?}");
+        Ok(())
+    }
+
+    /// With a hook the span exists before the write, and a start whose write failed says so on it.
+    ///
+    /// Checked by dropping the record on the path of a refused write.
+    #[tokio::test]
+    async fn a_refused_start_with_a_hook_marks_its_span_as_an_unconfirmed_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let outcomes =
+            record_spans_of_a_refused_start("hooked_refused_start_job", Some(Arc::new(EmptyBaggageHook))).await?;
+
+        assert_eq!(outcomes, vec![Some("start_unconfirmed".to_string())]);
+        Ok(())
+    }
+
+    /// Hook that panics on every call, the way a defect inside it would.
+    struct PanickingHook;
+
+    impl TaskHook for PanickingHook {
+        fn collect_start_baggage(&self, _task: &TaskStartContext<'_>) -> crate::core::baggage::Baggage {
+            panic!("the hook fails");
+        }
+    }
+
+    /// A hook that panics leaves a span no executor ran in, and it says so; the panic still reaches
+    /// whoever started the task, which is what the pool answers for.
+    ///
+    /// Checked by dropping the record before the panic is resumed.
+    #[tokio::test]
+    async fn a_start_whose_hook_panics_marks_its_span_as_a_lost_start() -> Result<(), Box<dyn std::error::Error>> {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let outcomes = ExecutionSpanOutcomes::default();
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(outcomes.clone()));
+        let job_def = job_running(
+            "panicking_hook_start_job",
+            UNCANCELLED_TASK_TIMEOUT,
+            task_fn(|_ctx| async { Ok(TaskOutcome::empty()) }),
+        );
+        let job_code = job_def.code().clone();
+        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::new());
+        let cancel_token = CancellationToken::new();
+        let mut job = Job::new(&job_def, HashMap::new(), Uuid::from_u128(7_302))?;
+        storage.save_job(&mut job, &cancel_token).await?;
+        let worker = Worker::new(
+            Uuid::new_v4(),
+            RetrierConfig::default(),
+            WorkerContext {
+                job_registry: Arc::new(JobRegistry::new(vec![job_def])?),
+                storage,
+                metrics: Arc::new(NoopMetrics),
+                iteration_notifier: None,
+                finished_iterations: Arc::new(IgnoredIterations),
+                task_hook: Some(Arc::new(PanickingHook)),
+            },
+        );
+
+        let task_start = AssertUnwindSafe(start_task_of(&worker, &job_code, &cancel_token))
+            .catch_unwind()
+            .await;
+
+        assert!(task_start.is_err(), "the panic of the hook must reach the caller");
+        assert_eq!(outcomes.list_outcomes(), vec![Some("start_lost".to_string())]);
+        Ok(())
+    }
+
+    /// A start whose write lost its task to another worker left a span no executor ran in, and it
+    /// says the start was never written.
+    ///
+    /// Checked by dropping the record on the path of a stolen task, and by recording it as
+    /// unconfirmed there.
+    #[tokio::test]
+    async fn a_start_lost_to_another_worker_marks_its_span_as_a_lost_start() -> Result<(), Box<dyn std::error::Error>> {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let outcomes = ExecutionSpanOutcomes::default();
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(outcomes.clone()));
+        let job_def = job_running(
+            "stolen_start_job",
+            UNCANCELLED_TASK_TIMEOUT,
+            task_fn(|_ctx| async { Ok(TaskOutcome::empty()) }),
+        );
+        let job_code = job_def.code().clone();
+        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::new());
+        let cancel_token = CancellationToken::new();
+        let mut job = Job::new(&job_def, HashMap::new(), Uuid::from_u128(7_303))?;
+        storage.save_job(&mut job, &cancel_token).await?;
+        let stealing_storage = Arc::new(StartStealingStorage::new(Arc::clone(&storage), Uuid::from_u128(7_304)));
+        let worker = Worker::new(
+            Uuid::new_v4(),
+            RetrierConfig::default(),
+            WorkerContext {
+                job_registry: Arc::new(JobRegistry::new(vec![job_def])?),
+                storage: Arc::clone(&stealing_storage) as Arc<dyn Storage>,
+                metrics: Arc::new(NoopMetrics),
+                iteration_notifier: None,
+                finished_iterations: Arc::new(IgnoredIterations),
+                task_hook: Some(Arc::new(EmptyBaggageHook)),
+            },
+        );
+
+        let task_start = start_task_of(&worker, &job_code, &cancel_token).await;
+
+        assert_eq!(stealing_storage.interference_failure(), None);
+        assert_eq!(
+            stealing_storage.interferences(),
+            1,
+            "the rival must have started the task ahead of the write"
+        );
+        assert!(
+            matches!(task_start, TaskStart::LostToAnotherWorker),
+            "a start whose task another worker holds is lost"
+        );
+        assert_eq!(outcomes.list_outcomes(), vec![Some("start_lost".to_string())]);
         Ok(())
     }
 

@@ -38,7 +38,7 @@ async fn run_simple_job_execution(
     let executor = task_fn(move |ctx| {
         let executed = Arc::clone(&executed_clone);
         let task_input = Arc::clone(&task_input_clone);
-        let input = ctx.input().to_vec();
+        let input = ctx.task().get_input().to_vec();
 
         async move {
             *task_input.lock() = input;
@@ -143,7 +143,7 @@ async fn test_multi_task_sequence() -> Result<(), Box<dyn std::error::Error>> {
     let second_task_executor = task_fn(move |ctx| {
         let executed = Arc::clone(&second_executed_clone);
         let seen_input = Arc::clone(&second_input_clone);
-        let input = ctx.input().to_vec();
+        let input = ctx.task().get_input().to_vec();
 
         async move {
             executed.store(true, Ordering::SeqCst);

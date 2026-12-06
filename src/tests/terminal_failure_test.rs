@@ -106,7 +106,7 @@ async fn a_terminal_refusal_declared_through_the_handle_is_not_retried() -> Resu
             let executions = Arc::clone(&executions);
             async move {
                 executions.fetch_add(1, Ordering::SeqCst);
-                ctx.job().fail_task(ctx.id(), "decode detect input", TaskRetry::Never)?;
+                ctx.job().fail_task(ctx.task().id(), "decode detect input", TaskRetry::Never)?;
                 Ok(TaskOutcome::Deferred)
             }
         })

@@ -3,11 +3,13 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::core::baggage::Baggage;
 use crate::core::error::Error;
 use crate::core::job::JobCode;
 use crate::core::task::{ImmutableTask, TaskCode};
 use crate::execution::job_handle::JobHandle;
 
+// TODO(med): rename to ExecutionContext
 /// Everything one task execution is given: the task itself, the job it runs in, and the
 /// cancellation signal of this execution.
 ///
@@ -17,24 +19,24 @@ pub struct TaskContext {
     task: Arc<dyn ImmutableTask>,
     job: Arc<dyn JobHandle>,
     job_code: JobCode,
-    iter_num: u64,
+    job_iter_num: u64,
     cancel_token: CancellationToken,
 }
 
 impl TaskContext {
-    /// `job_code` and `iter_num` name the iteration of the job `job` is a handle to.
+    /// `job_code` and `job_iter_num` name the iteration of the job `job` is a handle to.
     pub(crate) const fn new(
         task: Arc<dyn ImmutableTask>,
         job: Arc<dyn JobHandle>,
         job_code: JobCode,
-        iter_num: u64,
+        job_iter_num: u64,
         cancel_token: CancellationToken,
     ) -> Self {
         Self {
             task,
             job,
             job_code,
-            iter_num,
+            job_iter_num,
             cancel_token,
         }
     }
@@ -45,21 +47,26 @@ impl TaskContext {
     }
 
     /// Number of the job's iteration the task runs in, the one the stored state names it by.
-    pub const fn iter_num(&self) -> u64 {
-        self.iter_num
+    pub const fn job_iter_num(&self) -> u64 {
+        self.job_iter_num
     }
 
+    // TODO(med): remove the deprecated `id`, `code` and `input`; they duplicate `Self::task`.
+
     /// Identifier of the task being executed.
+    #[deprecated(since = "0.2.0", note = "use `TaskContext::task().id()`")]
     pub fn id(&self) -> &Uuid {
         self.task.id()
     }
 
     /// Code the task was defined with.
+    #[deprecated(since = "0.2.0", note = "use `TaskContext::task().code()`")]
     pub fn code(&self) -> &TaskCode {
         self.task.code()
     }
 
     /// Input payload the task was created with. Empty if none was supplied.
+    #[deprecated(since = "0.2.0", note = "use `TaskContext::task().get_input()`")]
     pub fn input(&self) -> &[u8] {
         self.task.get_input()
     }
@@ -91,15 +98,14 @@ impl TaskContext {
         self.job.as_ref()
     }
 
-    /// Sets `key` to `value` in this execution's baggage, replacing an earlier entry of `key` - the
-    /// start hook's included; saved with the write that ends the execution. Calls
-    /// [`JobHandle::set_baggage`] on [`Self::job`], whose contract this is.
+    /// Sets the entries of `baggage` in this execution's baggage through
+    /// [`JobHandle::extend_task_baggage`] on [`Self::job`], whose contract this is.
     ///
     /// # Errors
     ///
-    /// The errors of [`JobHandle::set_baggage`].
-    pub fn set_baggage(&self, key: &str, value: &str) -> Result<(), Error> {
-        self.job.set_baggage(key, value)
+    /// The errors of [`JobHandle::extend_task_baggage`].
+    pub fn extend_task_baggage(&self, baggage: Baggage) -> Result<(), Error> {
+        self.job.extend_task_baggage(baggage)
     }
 
     /// Read-only view of the task being executed, for the fields not surfaced directly here.

@@ -25,7 +25,7 @@ use crate::storage::backend::{
     normalize_etag, send_request,
 };
 use crate::storage::object_storage::ObjectStorage;
-use crate::storage::paths::{DEFAULT_STATE_PREFIX, JobPaths};
+use crate::storage::paths::{CodecStateObjectKeys, DEFAULT_STATE_PREFIX};
 use crate::storage::s3_error::{S3Failure, classify_delete_failures, map_s3_error};
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, StorageError, StorageResult};
@@ -427,7 +427,7 @@ impl S3Backend {
 
         Ok(ObjectStorage::new(
             store,
-            JobPaths::new(config.state_prefix, codec),
+            CodecStateObjectKeys::new(config.state_prefix, codec),
             codec,
             registry,
             retrier,
@@ -1115,7 +1115,7 @@ mod tests {
 
         ObjectStorage::new(
             store,
-            JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec),
+            CodecStateObjectKeys::new(DEFAULT_STATE_PREFIX.to_string(), codec),
             codec,
             Arc::new(UnusedJobRegistry),
             Retrier::new(RetrierConfig::default()),
@@ -1213,6 +1213,50 @@ mod tests {
                  <Error><Code>Scripted</Code><Message>scripted failure</Message></Error>",
             ))
             .expect("the scripted response must build")
+    }
+
+    /// The `404` S3 answers with, its error document naming `code`.
+    fn build_not_found_response(code: &str) -> http::Response<SdkBody> {
+        http::Response::builder()
+            .status(404)
+            .header("content-type", "application/xml")
+            .body(SdkBody::from(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <Error><Code>{code}</Code><Message>scripted failure</Message></Error>"
+            )))
+            .expect("the scripted response must build")
+    }
+
+    /// A `404` naming the bucket is the store gone, and one naming the key is the object gone: a
+    /// reader tells an iteration cleanup deleted from a bucket removed under it by this alone.
+    ///
+    /// Checked by breaking it: mapping every `404` through the status table reads `NoSuchBucket`
+    /// as `NotFound`.
+    #[tokio::test]
+    async fn a_missing_bucket_is_told_from_a_missing_key() {
+        for (code, is_container_gone) in [("NoSuchBucket", true), ("NoSuchKey", false)] {
+            let store = build_store_answering(build_not_found_response(code));
+
+            let error = store
+                .get_object(
+                    "jobs/job/state-00000000000000000001.json",
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect_err("a 404 must not read as an object");
+
+            assert_eq!(
+                matches!(error, StorageError::ContainerNotFound(_)),
+                is_container_gone,
+                "{code}: {error:?}"
+            );
+            assert_eq!(
+                matches!(error, StorageError::NotFound(_)),
+                !is_container_gone,
+                "{code}: {error:?}"
+            );
+        }
     }
 
     /// A store that accepted the write and named no `ETag` leaves the worker with nothing to

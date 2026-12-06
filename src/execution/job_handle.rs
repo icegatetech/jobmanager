@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use uuid::Uuid;
 
+use crate::core::baggage::Baggage;
 use crate::core::error::{Error, JobError};
 use crate::core::job::Job;
 use crate::core::task::{ImmutableTask, TaskCode, TaskDefinition, TaskRef, TaskRetry};
@@ -119,10 +120,11 @@ pub trait JobHandle: Send + Sync {
     /// Returns an error if the handle is no longer valid.
     fn set_next_start_at(&self, next_start_at: DateTime<Utc>) -> Result<(), Error>;
 
-    /// Sets `key` to `value` in the baggage of this execution's own task, replacing an earlier
-    /// entry of `key` - one the pool's start hook began the execution with included.
+    /// Sets every entry of `baggage` in the baggage of this execution's own task, each replacing an
+    /// earlier entry of its key - one the pool's start hook began the execution with included. All
+    /// or nothing: when the entries do not fit, none is set.
     ///
-    /// The entry is saved with the write that ends the execution, whatever the task ends as:
+    /// The entries are saved with the write that ends the execution, whatever the task ends as:
     /// completed, failed, skipped, or resolved through this handle before
     /// [`TaskOutcome::Deferred`](crate::TaskOutcome::Deferred). An execution whose result is not
     /// saved saves none of its entries either - one cancelled by a shutdown or released by its
@@ -131,9 +133,10 @@ pub trait JobHandle: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Baggage`] if the entry passes a limit of [`Baggage`](crate::Baggage),
-    /// leaving the baggage as it was, or an error if the handle is no longer valid.
-    fn set_baggage(&self, key: &str, value: &str) -> Result<(), Error>;
+    /// Returns [`Error::Baggage`] if the entries would take the task's execution baggage past the
+    /// total limit of [`Baggage`], leaving the baggage as it was, or an error if the handle is no
+    /// longer valid.
+    fn extend_task_baggage(&self, baggage: Baggage) -> Result<(), Error>;
 
     /// Returns the current state of the task with the given id.
     ///
@@ -267,8 +270,8 @@ impl JobHandle for JobHandleImpl {
         })
     }
 
-    fn set_baggage(&self, key: &str, value: &str) -> Result<(), Error> {
-        self.write_job(|job| job.set_task_execution_baggage(&self.task_id, key, value))
+    fn extend_task_baggage(&self, baggage: Baggage) -> Result<(), Error> {
+        self.write_job(|job| job.extend_task_execution_baggage(&self.task_id, baggage))
     }
 
     fn get_task(&self, task_id: &Uuid) -> Result<Arc<dyn ImmutableTask>, Error> {
@@ -391,7 +394,7 @@ mod tests {
             handle.fail_task(&task_id, "late", TaskRetry::WhileBudgetLasts).err(),
             handle.skip_task_branch("late").err(),
             handle.set_next_start_at(Utc::now()).err(),
-            handle.set_baggage("late", "1").err(),
+            handle.extend_task_baggage(Baggage::new()).err(),
             handle.get_task(&task_id).err(),
             handle.get_tasks_by_code(&TaskCode::new("task")).err(),
             handle

@@ -45,7 +45,7 @@ async fn run_two_jobs_concurrent(harness: &dyn ProviderHarness) -> Result<(), Bo
     let executor = task_fn(move |ctx| {
         let primary_job_count = Arc::clone(&primary_job_count_clone);
         let secondary_job_count = Arc::clone(&secondary_job_count_clone);
-        let payload = ctx.input().to_vec();
+        let payload = ctx.task().get_input().to_vec();
 
         async move {
             match payload.as_slice() {

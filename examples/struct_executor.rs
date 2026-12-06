@@ -101,7 +101,7 @@ struct PublishRatesExecutor {
 #[async_trait]
 impl TaskExecutor for PublishRatesExecutor {
     async fn execute(&self, ctx: TaskContext) -> TaskResult {
-        let rates: Vec<Rate> = serde_json::from_slice(ctx.input())?;
+        let rates: Vec<Rate> = serde_json::from_slice(ctx.task().get_input())?;
         let published_total = self.store.publish_rates(rates);
         tracing::info!(published_total, "published rates");
         Ok(().into())

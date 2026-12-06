@@ -19,7 +19,7 @@ use crate::core::registry::JobRegistry;
 use crate::core::task::TaskDefinition;
 use crate::execution::executor::TaskExecutor;
 use crate::execution::jobs_manager::JobsManagerConfig;
-use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
+use crate::execution::task_hook::{TaskHook, TaskStartContext};
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::storage::reader::{JobRun, JobStateReader};
 use crate::storage::state_codec::JobStateCodecKind;
@@ -85,13 +85,13 @@ pub async fn start_pool(
     start_pool_with(harness, state_prefix, codec, job_def, metrics, None).await
 }
 
-/// [`start_pool`] whose task starts save what `start_baggage` returns, reporting to nothing.
-pub async fn start_pool_with_start_baggage(
+/// [`start_pool`] whose task starts save what `task_hook` returns, reporting to nothing.
+pub async fn start_pool_with_task_hook(
     harness: &dyn ProviderHarness,
     state_prefix: &str,
     codec: JobStateCodecKind,
     job_def: JobDefinition,
-    start_baggage: Arc<dyn TaskStartBaggage>,
+    task_hook: Arc<dyn TaskHook>,
 ) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
     start_pool_with(
         harness,
@@ -99,7 +99,7 @@ pub async fn start_pool_with_start_baggage(
         codec,
         job_def,
         Arc::new(NoopMetrics),
-        Some(start_baggage),
+        Some(task_hook),
     )
     .await
 }
@@ -135,11 +135,11 @@ async fn start_pool_with(
     codec: JobStateCodecKind,
     job_def: JobDefinition,
     metrics: Arc<dyn MetricsSink>,
-    start_baggage: Option<Arc<dyn TaskStartBaggage>>,
+    task_hook: Option<Arc<dyn TaskHook>>,
 ) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
     let job_registry = Arc::new(JobRegistry::new(vec![job_def.clone()])?);
     let storage = build_pool_storage(harness, state_prefix, codec, &job_registry).await?;
-    start_pool_over(storage, job_registry, job_def, metrics, start_baggage)
+    start_pool_over(storage, job_registry, job_def, metrics, task_hook)
 }
 
 async fn build_pool_storage(
@@ -163,14 +163,14 @@ fn start_pool_over(
     job_registry: Arc<JobRegistry>,
     job_def: JobDefinition,
     metrics: Arc<dyn MetricsSink>,
-    start_baggage: Option<Arc<dyn TaskStartBaggage>>,
+    task_hook: Option<Arc<dyn TaskHook>>,
 ) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
     ManagerEnv::with_metrics(
         storage,
         JobsManagerConfig {
             worker_count: 1,
             scheduler_config: build_poll_schedule_config(Duration::from_millis(20), Duration::ZERO),
-            start_baggage,
+            task_hook,
             ..Default::default()
         },
         job_registry,
@@ -193,12 +193,12 @@ impl StartNamingHook {
     }
 }
 
-impl TaskStartBaggage for StartNamingHook {
-    fn collect_start_baggage(&self, task: &StartingTask<'_>) -> Baggage {
+impl TaskHook for StartNamingHook {
+    fn collect_start_baggage(&self, task: &TaskStartContext<'_>) -> Baggage {
         self.seen_starts.lock().push((task.job_code().clone(), task.task_id()));
         let mut baggage = Baggage::new();
         baggage
-            .insert("started", format!("{}/{}", task.task_code(), task.iter_num()))
+            .insert("started", format!("{}/{}", task.task_code(), task.job_iter_num()))
             .expect("a task code of a case is far below the value limit");
         baggage
     }

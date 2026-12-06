@@ -17,7 +17,7 @@ use crate::storage::gcs_error::{
     map_response_status,
 };
 use crate::storage::object_storage::ObjectStorage;
-use crate::storage::paths::{DEFAULT_STATE_PREFIX, JobPaths};
+use crate::storage::paths::{CodecStateObjectKeys, DEFAULT_STATE_PREFIX};
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, StorageError, StorageResult};
 
@@ -299,7 +299,7 @@ impl GcsBackend {
 
         Ok(ObjectStorage::new(
             store,
-            JobPaths::new(config.state_prefix, codec),
+            CodecStateObjectKeys::new(config.state_prefix, codec),
             codec,
             registry,
             retrier,
@@ -701,7 +701,7 @@ mod tests {
 
         ObjectStorage::new(
             store,
-            JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec),
+            CodecStateObjectKeys::new(DEFAULT_STATE_PREFIX.to_string(), codec),
             codec,
             Arc::new(UnusedJobRegistry),
             Retrier::new(RetrierConfig::default()),

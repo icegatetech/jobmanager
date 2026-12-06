@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
             j.add_task(
                 TaskDefinition::new("first_step", Duration::from_secs(5)),
                 task_fn(|ctx| async move {
-                    tracing::info!("[FirstStep] Started, task_id: {}", ctx.id());
+                    tracing::info!("[FirstStep] Started, task_id: {}", ctx.task().id());
 
                     // Simulate work
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
             j.add_task_executor(
                 "second_step",
                 task_fn(|ctx| {
-                    let input = String::from_utf8_lossy(ctx.input()).to_string();
+                    let input = String::from_utf8_lossy(ctx.task().get_input()).to_string();
 
                     async move {
                         tracing::info!("[SecondStep] Started, input: {}", input);

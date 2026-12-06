@@ -60,7 +60,7 @@ async fn run_one_iteration(total: Arc<AtomicU64>) -> Result<()> {
 
 /// The executor under test: sums the comma-separated numbers in its input into the shared total.
 fn sum_input(total: &AtomicU64, ctx: &TaskContext) -> TaskResult {
-    let input = String::from_utf8_lossy(ctx.input()).to_string();
+    let input = String::from_utf8_lossy(ctx.task().get_input()).to_string();
     let mut sum: u64 = 0;
     for part in input.split(',') {
         sum += part.trim().parse::<u64>()?;

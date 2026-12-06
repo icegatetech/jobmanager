@@ -19,9 +19,9 @@ async fn main() -> Result<()> {
             j.add_task(
                 TaskDefinition::new("my task code", Duration::from_secs(5)),
                 task_fn(|ctx| async move {
-                    tracing::info!("Executing task: {}", ctx.id());
+                    tracing::info!("Executing task: {}", ctx.task().id());
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    tracing::info!("Task completed: {}", ctx.id());
+                    tracing::info!("Task completed: {}", ctx.task().id());
                     Ok(b"done".to_vec().into())
                 }),
             );

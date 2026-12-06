@@ -13,9 +13,13 @@ pub(crate) const DEFAULT_STATE_PREFIX: &str = "jobs";
 
 /// Keys of the state objects under one prefix, whatever codec wrote them.
 ///
-/// The one description of the key layout: [`JobPaths`] builds and parses the keys of its own codec
+/// The one description of the key layout: [`CodecStateObjectKeys`] builds and parses the keys of its own codec
 /// through it, and a reader of the stored state, which meets objects of either codec under one
 /// prefix, uses it directly.
+///
+/// A job code is one segment of a key, used verbatim:
+/// [`JobRegistry::new`](crate::core::registry::JobRegistry::new) refuses a code holding a `/`, which
+/// would put the state of one job below the prefix of another.
 #[derive(Debug)]
 pub(crate) struct StateObjectKeys {
     path_prefix: String,
@@ -37,9 +41,14 @@ impl StateObjectKeys {
         format!("{}/{}/", self.path_prefix, job_code.as_str())
     }
 
-    /// Key iteration `iter_num` of `job_code` is stored under by the codec `codec` names.
-    pub(crate) fn build_iteration_key(&self, job_code: &JobCode, iter_num: u64, codec: JobStateCodecKind) -> String {
-        self.build_key(job_code, iter_num, codec.codec().file_extension())
+    /// Key iteration `iter_num` of `job_code` is stored under by the codec `codec_kind` names.
+    pub(crate) fn build_iteration_key(
+        &self,
+        job_code: &JobCode,
+        iter_num: u64,
+        codec_kind: JobStateCodecKind,
+    ) -> String {
+        self.build_key(job_code, iter_num, codec_kind.codec().file_extension())
     }
 
     fn build_key(&self, job_code: &JobCode, iter_num: u64, file_extension: &str) -> String {
@@ -55,22 +64,23 @@ impl StateObjectKeys {
 
     /// What `key` names, or `None` when it is not a state object under this prefix.
     ///
-    /// A job code is one segment of its key - the rule [`JobCode`] states - so a key nested deeper
-    /// below a job's prefix is not a state object of that job or of any other: what follows the
-    /// code is then no state object's name.
-    pub(crate) fn parse_key<'a>(&self, key: &'a str) -> Option<StateObjectName<'a>> {
+    /// A job code is one segment of its key -
+    /// [`JobRegistry::new`](crate::core::registry::JobRegistry::new) holds every code to that - so a
+    /// key nested deeper below a job's prefix is not a state object of that job or of any other:
+    /// what follows the code is then no state object's name.
+    pub(crate) fn parse_key<'a>(&self, key: &'a str) -> Option<StateObjectKey<'a>> {
         let relative_key = key.strip_prefix(self.path_prefix.as_str())?.strip_prefix('/')?;
         let (job_code, file_name) = relative_key.split_once('/')?;
         if job_code.is_empty() {
             return None;
         }
-        let codec = JobStateCodecKind::find_by_file_name(file_name)?;
-        let iter_num = Self::parse_file_name(file_name, codec.codec().file_extension())?;
+        let codec_kind = JobStateCodecKind::find_by_file_name(file_name)?;
+        let iter_num = Self::parse_file_name(file_name, codec_kind.codec().file_extension())?;
 
-        Some(StateObjectName {
+        Some(StateObjectKey {
             job_code,
             iter_num,
-            codec,
+            codec_kind,
         })
     }
 
@@ -88,13 +98,13 @@ impl StateObjectKeys {
 }
 
 /// What the key of a state object names.
-pub(crate) struct StateObjectName<'a> {
+pub(crate) struct StateObjectKey<'a> {
     job_code: &'a str,
     iter_num: u64,
-    codec: JobStateCodecKind,
+    codec_kind: JobStateCodecKind,
 }
 
-impl<'a> StateObjectName<'a> {
+impl<'a> StateObjectKey<'a> {
     pub(crate) const fn job_code(&self) -> &'a str {
         self.job_code
     }
@@ -103,23 +113,23 @@ impl<'a> StateObjectName<'a> {
         self.iter_num
     }
 
-    pub(crate) const fn codec(&self) -> JobStateCodecKind {
-        self.codec
+    pub(crate) const fn codec_kind(&self) -> JobStateCodecKind {
+        self.codec_kind
     }
 }
 
 /// Object keys of one backend: the prefix its state objects live under and the extension of the
 /// codec that writes them.
 ///
-/// Both are held together because a key is only readable back by the codec that produced it: a path
+/// Both are held together because a key is only readable back by the codec that produced it: a key
 /// built with one extension and parsed with another names an iteration that is invisible to
 /// cleanup.
-pub(crate) struct JobPaths {
+pub(crate) struct CodecStateObjectKeys {
     state_object_keys: StateObjectKeys,
     file_extension: &'static str,
 }
 
-impl JobPaths {
+impl CodecStateObjectKeys {
     pub(crate) fn new(path_prefix: String, codec: &dyn JobStateCodec) -> Self {
         Self {
             state_object_keys: StateObjectKeys::new(path_prefix),
@@ -132,16 +142,16 @@ impl JobPaths {
         self.state_object_keys.build_job_prefix(job_code)
     }
 
-    pub(crate) fn build_job_iteration_path(&self, job_code: &JobCode, iter_num: u64) -> String {
+    pub(crate) fn build_iteration_key(&self, job_code: &JobCode, iter_num: u64) -> String {
         self.state_object_keys.build_key(job_code, iter_num, self.file_extension)
     }
 
-    /// Iteration number `file_path` carries, or [`StorageError::Other`] when the path is not a
-    /// state object of this codec.
-    pub(crate) fn parse_iter_num(&self, file_path: &str) -> StorageResult<u64> {
-        let (_, file_name) = file_path
+    /// Iteration number `key` carries, or [`StorageError::Other`] when the key is not a state
+    /// object of this codec.
+    pub(crate) fn parse_iteration_key(&self, key: &str) -> StorageResult<u64> {
+        let (_, file_name) = key
             .rsplit_once('/')
-            .ok_or_else(|| StorageError::Other(format!("Cannot split file path {file_path}")))?;
+            .ok_or_else(|| StorageError::Other(format!("Cannot split key {key}")))?;
 
         StateObjectKeys::parse_file_name(file_name, self.file_extension)
             .ok_or_else(|| StorageError::Other(format!("Invalid filename format {file_name}")))
@@ -156,14 +166,14 @@ mod tests {
         JobCode::new("job")
     }
 
-    fn build_json_keys() -> JobPaths {
-        JobPaths::new("jobs".to_string(), JobStateCodecKind::Json.codec())
+    fn build_json_keys() -> CodecStateObjectKeys {
+        CodecStateObjectKeys::new("jobs".to_string(), JobStateCodecKind::Json.codec())
     }
 
     #[test]
-    fn a_state_path_carries_the_inverted_iteration_number() {
+    fn a_state_key_carries_the_inverted_iteration_number() {
         assert_eq!(
-            build_json_keys().build_job_iteration_path(&build_job_code(), 1),
+            build_json_keys().build_iteration_key(&build_job_code(), 1),
             "jobs/job/state-18446744073709551614.json"
         );
     }
@@ -171,13 +181,10 @@ mod tests {
     #[test]
     fn a_later_iteration_sorts_before_an_earlier_one() {
         let keys = build_json_keys();
-        let earlier_path = keys.build_job_iteration_path(&build_job_code(), 1);
-        let later_path = keys.build_job_iteration_path(&build_job_code(), 2);
+        let earlier_key = keys.build_iteration_key(&build_job_code(), 1);
+        let later_key = keys.build_iteration_key(&build_job_code(), 2);
 
-        assert!(
-            later_path < earlier_path,
-            "{later_path} must sort before {earlier_path}"
-        );
+        assert!(later_key < earlier_key, "{later_key} must sort before {earlier_key}");
     }
 
     #[test]
@@ -185,37 +192,37 @@ mod tests {
         let keys = build_json_keys();
 
         for iter_num in [0_u64, 1, u64::MAX] {
-            let path = keys.build_job_iteration_path(&build_job_code(), iter_num);
+            let key = keys.build_iteration_key(&build_job_code(), iter_num);
 
-            let parsed_iter_num = keys.parse_iter_num(&path).expect("a path this module built must parse");
+            let parsed_iter_num = keys.parse_iteration_key(&key).expect("a key this module built must parse");
 
-            assert_eq!(parsed_iter_num, iter_num, "path was {path}");
+            assert_eq!(parsed_iter_num, iter_num, "key was {key}");
         }
     }
 
     #[test]
-    fn a_path_of_another_codec_is_refused() {
+    fn a_key_of_another_codec_is_refused() {
         let error = build_json_keys()
-            .parse_iter_num("jobs/job/state-18446744073709551614.cbor")
-            .expect_err("a path of another codec must not parse");
+            .parse_iteration_key("jobs/job/state-18446744073709551614.cbor")
+            .expect_err("a key of another codec must not parse");
 
         assert!(matches!(error, StorageError::Other(_)), "got: {error}");
     }
 
     #[test]
-    fn a_path_without_a_directory_is_refused() {
+    fn a_key_without_a_directory_is_refused() {
         let error = build_json_keys()
-            .parse_iter_num("state-18446744073709551614.json")
-            .expect_err("a path carrying no job directory must not parse");
+            .parse_iteration_key("state-18446744073709551614.json")
+            .expect_err("a key carrying no job directory must not parse");
 
         assert!(matches!(error, StorageError::Other(_)), "got: {error}");
     }
 
     #[test]
-    fn a_path_whose_number_is_not_a_number_is_refused() {
+    fn a_key_whose_number_is_not_a_number_is_refused() {
         let error = build_json_keys()
-            .parse_iter_num("jobs/job/state-latest.json")
-            .expect_err("a path whose number is not a number must not parse");
+            .parse_iteration_key("jobs/job/state-latest.json")
+            .expect_err("a key whose number is not a number must not parse");
 
         assert!(matches!(error, StorageError::Other(_)), "got: {error}");
     }
@@ -226,9 +233,13 @@ mod tests {
 
     /// What a parsed key names, in a shape a case can compare.
     fn parse_state_key(key: &str) -> Option<(&str, u64, JobStateCodecKind)> {
-        build_state_object_keys()
-            .parse_key(key)
-            .map(|name| (name.job_code(), name.iter_num(), name.codec()))
+        build_state_object_keys().parse_key(key).map(|state_object_key| {
+            (
+                state_object_key.job_code(),
+                state_object_key.iter_num(),
+                state_object_key.codec_kind(),
+            )
+        })
     }
 
     #[test]

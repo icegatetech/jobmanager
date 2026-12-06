@@ -42,7 +42,7 @@ async fn a_handle_kept_by_a_background_task_leaves_the_job_saved_and_refuses_the
                 let release = Arc::clone(&release_in_executor);
                 let reports = late_call_reports.clone();
                 async move {
-                    let task_id = *ctx.id();
+                    let task_id = *ctx.task().id();
                     tokio::spawn(async move {
                         release.notified().await;
                         let late_call = ctx.job().complete_task(&task_id, b"late".to_vec());

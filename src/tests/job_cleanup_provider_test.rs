@@ -211,7 +211,7 @@ async fn run_concurrent_workers_report_each_started_iteration_once(
                 metrics: Arc::new(NoopMetrics),
                 iteration_notifier: Some(sender.clone()),
                 finished_iterations: Arc::clone(&finished_iterations),
-                start_baggage: None,
+                task_hook: None,
             },
         );
         let worker_pool = WorkerPool::new(

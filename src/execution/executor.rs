@@ -186,7 +186,7 @@ mod tests {
     /// The second registration path: an async closure, which reads the context it was handed.
     #[tokio::test]
     async fn closure_executor_runs_through_the_trait_object() {
-        let executor = task_fn(|ctx| async move { Ok(TaskOutcome::Completed(ctx.input().to_vec())) });
+        let executor = task_fn(|ctx| async move { Ok(TaskOutcome::Completed(ctx.task().get_input().to_vec())) });
 
         let outcome = executor.execute(test_context()).await.unwrap();
 

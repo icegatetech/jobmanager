@@ -37,7 +37,7 @@ async fn run_concurrent_workers_test(
     // Init task executor
     let primary_executor = task_fn(move |ctx| {
         let executed = Arc::clone(&executed_primary_tasks_counter);
-        let task_id = *ctx.id();
+        let task_id = *ctx.task().id();
 
         async move {
             // Create multiple work tasks
@@ -57,7 +57,7 @@ async fn run_concurrent_workers_test(
     // Work task executor
     let secondary_executor = task_fn(move |ctx| {
         let executed = Arc::clone(&executed_sec_tasks_counter);
-        let task_id = *ctx.id();
+        let task_id = *ctx.task().id();
 
         async move {
             // Simulate some work

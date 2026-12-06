@@ -120,6 +120,30 @@ impl Baggage {
         Ok(())
     }
 
+    /// Sets every entry of `other`, each replacing an earlier entry of its key.
+    ///
+    /// All or nothing: the entries of `other` already passed the limits of one entry, so only the
+    /// total can refuse them, and then none is set.
+    ///
+    /// # Errors
+    ///
+    /// [`BaggageError::TooLarge`] if the entries would take the map past [`MAX_BAGGAGE_BYTES`];
+    /// this baggage is then left as it was.
+    pub fn extend(&mut self, other: Self) -> Result<(), BaggageError> {
+        let (replaced_bytes, added_bytes) =
+            other.0.iter().fold((0, 0), |(replaced_bytes, added_bytes), (key, value)| {
+                let earlier_bytes = self.0.get(key).map_or(0, |earlier| key.len() + earlier.len());
+                (replaced_bytes + earlier_bytes, added_bytes + key.len() + value.len())
+            });
+        let bytes = self.byte_len() - replaced_bytes + added_bytes;
+        if bytes > MAX_BAGGAGE_BYTES {
+            return Err(BaggageError::TooLarge { bytes });
+        }
+
+        self.0.extend(other.0);
+        Ok(())
+    }
+
     /// The value of `key`, if it has an entry.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.0.get(key).map(String::as_str)
@@ -138,16 +162,6 @@ impl Baggage {
     /// The entries as the map that holds them.
     pub(crate) const fn entries(&self) -> &BTreeMap<String, String> {
         &self.0
-    }
-
-    /// The entries of this baggage with every entry of `over` laid on them, an entry of `over`
-    /// replacing one of the same key.
-    ///
-    /// A plain map rather than a baggage: together the two may pass the limits.
-    pub(crate) fn overlay(&self, over: &Self) -> BTreeMap<String, String> {
-        let mut entries = self.0.clone();
-        entries.extend(over.0.iter().map(|(key, value)| (key.clone(), value.clone())));
-        entries
     }
 
     /// Refuses an entry past a limit of one entry; the total is the caller's to check.
@@ -180,7 +194,7 @@ mod tests {
     use super::*;
 
     /// A string of `count` two-byte characters, so a limit in bytes is told from one in characters.
-    fn two_byte_chars(count: usize) -> String {
+    fn build_two_byte_chars(count: usize) -> String {
         "\u{e9}".repeat(count)
     }
 
@@ -193,14 +207,16 @@ mod tests {
     fn baggage_limits_count_bytes() {
         let mut baggage = Baggage::new();
 
-        baggage.insert(two_byte_chars(64), "v").expect("128 bytes is at the limit");
+        baggage
+            .insert(build_two_byte_chars(64), "v")
+            .expect("128 bytes is at the limit");
 
-        let key_error = baggage.insert(two_byte_chars(65), "v").unwrap_err();
+        let key_error = baggage.insert(build_two_byte_chars(65), "v").unwrap_err();
         assert!(
             matches!(key_error, BaggageError::KeyTooLong { bytes: 130, .. }),
             "{key_error:?}"
         );
-        let value_error = baggage.insert("k", two_byte_chars(129)).unwrap_err();
+        let value_error = baggage.insert("k", build_two_byte_chars(129)).unwrap_err();
         assert!(
             matches!(value_error, BaggageError::ValueTooLong { bytes: 258, .. }),
             "{value_error:?}"
@@ -326,7 +342,7 @@ mod tests {
     fn baggage_round_trips_through_json_at_the_total_limit() {
         let mut baggage = build_five_longest_entries();
         baggage
-            .insert("\u{fc}", two_byte_chars(63))
+            .insert("\u{fc}", build_two_byte_chars(63))
             .expect("2048 bytes is at the total");
         assert_eq!(baggage.byte_len(), 2048);
 
@@ -339,21 +355,79 @@ mod tests {
     }
 
     #[test]
-    fn overlay_prefers_the_entries_laid_over() {
-        let mut base = Baggage::new();
-        base.insert("k", "base").expect("fits");
-        base.insert("only", "d").expect("fits");
-        let mut over = Baggage::new();
-        over.insert("k", "over").expect("fits");
+    fn baggage_extend_replaces_its_keys_and_keeps_the_rest() {
+        let mut baggage = Baggage::new();
+        baggage.insert("k", "first").expect("fits");
+        baggage.insert("only", "kept").expect("fits");
+        let mut other = Baggage::new();
+        other.insert("k", "second").expect("fits");
+        other.insert("new", "added").expect("fits");
 
-        let entries = base.overlay(&over);
+        baggage.extend(other).expect("fits");
 
         assert_eq!(
-            entries,
-            BTreeMap::from([
-                ("k".to_string(), "over".to_string()),
-                ("only".to_string(), "d".to_string()),
+            baggage.entries(),
+            &BTreeMap::from([
+                ("k".to_string(), "second".to_string()),
+                ("new".to_string(), "added".to_string()),
+                ("only".to_string(), "kept".to_string()),
             ])
         );
+    }
+
+    /// One entry of `other` past the total refuses them all, the ones that would have fitted too.
+    #[test]
+    fn baggage_extend_past_the_total_sets_none_of_the_entries() {
+        let mut baggage = build_five_longest_entries();
+        let before = baggage.clone();
+        let mut other = Baggage::new();
+        other.insert("a", "v".repeat(10)).expect("fits");
+        other.insert("b", "v".repeat(200)).expect("fits");
+
+        let error = baggage.extend(other).unwrap_err();
+
+        assert_eq!(error, BaggageError::TooLarge { bytes: 1920 + 11 + 201 });
+        assert_eq!(baggage, before);
+    }
+
+    /// The total holds for `extend` to the byte: one byte past it refuses the entry.
+    ///
+    /// Checked by breaking it: letting `extend` accept one byte past the total.
+    #[test]
+    fn baggage_extend_refuses_one_byte_past_the_total() {
+        let mut baggage = build_five_longest_entries();
+        baggage.insert("r", "v".repeat(127)).expect("2048 bytes is at the total");
+        let before = baggage.clone();
+        let mut other = Baggage::new();
+        other.insert("z", "").expect("fits");
+
+        assert_eq!(baggage.extend(other), Err(BaggageError::TooLarge { bytes: 2049 }));
+        assert_eq!(baggage, before);
+    }
+
+    /// A map built from outside the crate is held to the total to the byte, as `insert` is.
+    ///
+    /// Checked by breaking it: letting the conversion accept one byte past the total.
+    #[test]
+    fn baggage_from_a_map_one_byte_past_the_total_is_refused() {
+        let mut entries: BTreeMap<String, String> =
+            (0..5).map(|position| (format!("{position:0>128}"), "v".repeat(256))).collect();
+        entries.insert("r".to_string(), "v".repeat(128));
+
+        assert_eq!(Baggage::try_from(entries), Err(BaggageError::TooLarge { bytes: 2049 }));
+    }
+
+    /// As with `insert`, an entry `other` replaces is measured without its earlier value.
+    #[test]
+    fn baggage_extend_replaces_a_value_at_the_total_limit() {
+        let mut baggage = build_five_longest_entries();
+        baggage.insert("r", "v".repeat(127)).expect("2048 bytes is at the total");
+        let mut other = Baggage::new();
+        other.insert("r", "w".repeat(127)).expect("fits");
+
+        baggage.extend(other).expect("a value as long as the one it replaces fits");
+
+        assert_eq!(baggage.get("r"), Some("w".repeat(127).as_str()));
+        assert_eq!(baggage.byte_len(), 2048);
     }
 }

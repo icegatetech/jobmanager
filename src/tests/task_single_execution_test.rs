@@ -42,7 +42,7 @@ async fn a_task_completed_by_a_rival_is_not_resurrected_by_its_creator() -> Resu
         let executed_task_ids = Arc::clone(&executed_task_ids);
         task_fn(move |ctx| {
             let executed_task_ids = Arc::clone(&executed_task_ids);
-            let task_id = *ctx.id();
+            let task_id = *ctx.task().id();
 
             async move {
                 *executed_task_ids.entry(task_id).or_insert(0) += 1;
@@ -61,7 +61,7 @@ async fn a_task_completed_by_a_rival_is_not_resurrected_by_its_creator() -> Resu
         let executed_task_ids = Arc::clone(&executed_task_ids);
         task_fn(move |ctx| {
             let executed_task_ids = Arc::clone(&executed_task_ids);
-            let task_id = *ctx.id();
+            let task_id = *ctx.task().id();
 
             async move {
                 *executed_task_ids.entry(task_id).or_insert(0) += 1;

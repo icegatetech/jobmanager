@@ -21,10 +21,10 @@ use crate::execution::executor::{TaskExecutor, TaskOutcome, task_fn};
 use crate::execution::job_cleaner::{JobCleaner, JobCleanerConfig};
 use crate::execution::jobs_manager::JobsManagerConfig;
 use crate::execution::scheduler::PollSchedulerConfig;
-use crate::execution::start_baggage::TaskStartBaggage;
+use crate::execution::task_hook::TaskHook;
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::storage::cached::CachedStorage;
-use crate::storage::paths::JobPaths;
+use crate::storage::paths::CodecStateObjectKeys;
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, Storage};
 
@@ -401,7 +401,7 @@ async fn run_running_a_single_task_job_once_with_a_start_hook_costs_four_request
         JobsManagerConfig {
             worker_count: 1,
             scheduler_config: super::common::build_poll_schedule_config(POLL_INTERVAL, Duration::ZERO),
-            start_baggage: Some(Arc::new(StartNamingHook::default()) as Arc<dyn TaskStartBaggage>),
+            task_hook: Some(Arc::new(StartNamingHook::default()) as Arc<dyn TaskHook>),
             ..build_pool_config()
         },
     )?;
@@ -1291,11 +1291,12 @@ async fn run_trimming_a_tail_of_two_iterations(
     // count and the same request numbers, and what it would have thrown away is the state the job
     // runs on. The names are read back as iteration numbers so the assertion is about iterations,
     // which is what the retention boundary is stated in.
-    let state_object_keys = JobPaths::new(TRIMMED_TAIL_STATE_PREFIX.to_string(), JobStateCodecKind::Json.codec());
+    let codec_state_object_keys =
+        CodecStateObjectKeys::new(TRIMMED_TAIL_STATE_PREFIX.to_string(), JobStateCodecKind::Json.codec());
     let kept_keys = harness.read_state_keys(TRIMMED_TAIL_STATE_PREFIX).await?;
     let mut kept_iter_nums = kept_keys
         .iter()
-        .map(|key| state_object_keys.parse_iter_num(key))
+        .map(|key| codec_state_object_keys.parse_iteration_key(key))
         .collect::<Result<Vec<u64>, _>>()?;
     kept_iter_nums.sort_unstable();
     assert_eq!(

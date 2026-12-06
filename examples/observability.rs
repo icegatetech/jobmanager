@@ -153,7 +153,7 @@ async fn plan_work(ctx: TaskContext) -> TaskResult {
 /// would leave the span entered on whatever the runtime polls next, and would make the future
 /// `!Send` - which a task executor has to be.
 async fn run_work(ctx: TaskContext) -> TaskResult {
-    let input: WorkInput = serde_json::from_slice(ctx.input())?;
+    let input: WorkInput = serde_json::from_slice(ctx.task().get_input())?;
     let span = tracing::info_span!("work", correlation_id = %input.correlation_id);
 
     async move {

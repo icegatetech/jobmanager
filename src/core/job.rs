@@ -15,8 +15,8 @@ use crate::execution::executor::TaskExecutor;
 
 /// Job identifier used to select a job definition and persisted state.
 ///
-/// A code is one path segment of the keys the job's state is stored under, used verbatim: it is
-/// not empty and holds no `/`, which would put the state below the prefix of another job.
+/// Not empty and holds no `/`: [`JobsManagerBuilder::build`](crate::JobsManagerBuilder::build)
+/// refuses any other code.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobCode(String);
@@ -24,7 +24,7 @@ pub struct JobCode(String);
 impl JobCode {
     /// Wraps a raw code as-is; nothing is validated here.
     ///
-    /// That the code is one path segment, and is unique, is enforced later, by
+    /// That the code is not empty, holds no `/` and is unique is enforced later, by
     /// [`JobsManagerBuilder::build`](crate::JobsManagerBuilder::build).
     pub fn new(code: impl Into<String>) -> Self {
         Self(code.into())
@@ -874,19 +874,16 @@ impl Job {
         Ok(())
     }
 
-    /// Sets `key` to `value` in the baggage of the execution the latest start of `task_id` began.
+    /// Sets every entry of `baggage` in the baggage of the execution the latest start of `task_id`
+    /// began.
     ///
     /// # Errors
     ///
     /// Returns [`JobError::TaskNotFound`] if the job does not hold the task, or
-    /// [`JobError::Baggage`] if the entry passes a limit, leaving the baggage as it was.
-    pub(crate) fn set_task_execution_baggage(
-        &mut self,
-        task_id: &Uuid,
-        key: &str,
-        value: &str,
-    ) -> Result<(), JobError> {
-        Arc::make_mut(self.get_task_arc_mut(task_id)?).set_execution_baggage(key, value)?;
+    /// [`JobError::Baggage`] if the entries would pass the total limit, leaving the baggage as it
+    /// was.
+    pub(crate) fn extend_task_execution_baggage(&mut self, task_id: &Uuid, baggage: Baggage) -> Result<(), JobError> {
+        Arc::make_mut(self.get_task_arc_mut(task_id)?).extend_execution_baggage(baggage)?;
         Ok(())
     }
 
@@ -1647,24 +1644,17 @@ impl Job {
             .collect()
     }
 
-    /// The dependency that makes `task` unreachable, if any, and the cause it hands down. A failure
-    /// outranks a decision, so the scan reads every dependency rather than stopping at the first
-    /// hit.
+    /// The dependency of this job that makes `task` unreachable, if any, and the cause it hands down.
     fn find_unreachable_dependency_of(&self, task: &Task, now: DateTime<Utc>) -> Option<UnreachableTask> {
-        task.depends_on()
-            .iter()
-            .filter_map(|dependency_id| {
-                let dependency = self.tasks_by_id.get(dependency_id)?;
-                match task.judge_dependency(dependency, now) {
-                    DependencyVerdict::Skipped(cause) => Some(UnreachableTask {
-                        task_id: *task.id(),
-                        cause,
-                        dependency_id: *dependency_id,
-                    }),
-                    DependencyVerdict::Unblocked | DependencyVerdict::Blocked => None,
-                }
-            })
-            .max_by_key(|unreachable| unreachable.cause.carries_failure())
+        task.find_unreachable_dependency(
+            |dependency_id| self.tasks_by_id.get(dependency_id).map(AsRef::as_ref),
+            now,
+        )
+        .map(|(dependency_id, cause)| UnreachableTask {
+            task_id: *task.id(),
+            cause,
+            dependency_id,
+        })
     }
 
     /// Whether every dependency of `task` has settled in a way `task` accepts.
@@ -4627,6 +4617,55 @@ mod tests {
         assert_eq!(merged_task.attempt(), 1);
     }
 
+    /// The start baggage is on the worker's copy only, so the merge carrying the started task onto
+    /// the stored state is what saves it when the write of the start conflicts: a conflict that is
+    /// merged loses the task to nobody, and only a lost task drops what its hook returned.
+    ///
+    /// Checked by breaking it: carrying over only the fields of the start - status, owner, moments
+    /// and attempt - instead of the worker's task leaves the execution baggage empty.
+    #[test]
+    fn merge_with_picked_task_keeps_the_start_baggage() {
+        let task_id = Uuid::from_u128(1055);
+        let worker_id = Uuid::from_u128(1056);
+        let mut definition_baggage = Baggage::new();
+        definition_baggage.insert("partition", "p").unwrap();
+        let mut saved_job = restore_job(
+            Uuid::from_u128(1057),
+            JobStatus::Started,
+            vec![Task::restore(RestoredTask {
+                id: task_id,
+                definition_baggage: definition_baggage.clone(),
+                ..restored_task_fields()
+            })],
+            1,
+            None,
+            None,
+            Uuid::from_u128(1058),
+            None,
+            None,
+            None,
+            HashMap::new(),
+        );
+        let mut worker_job = saved_job.clone();
+        assert_eq!(
+            worker_job.pick_task_to_execute(&worker_id).unwrap(),
+            TaskPickup::Ready(task_id)
+        );
+        worker_job.start_task(&task_id, worker_id).unwrap();
+        let mut start_baggage = Baggage::new();
+        start_baggage.insert("started", "t/1").unwrap();
+        worker_job.record_task_start_baggage(&task_id, start_baggage.clone()).unwrap();
+
+        saved_job.merge_with_picked_task(&worker_job, &worker_id, &task_id).unwrap();
+
+        let merged_task = saved_job.find_task(&task_id).unwrap();
+        assert_eq!(merged_task.execution_baggage(), &start_baggage);
+        assert_eq!(merged_task.definition_baggage(), &definition_baggage);
+        assert!(matches!(merged_task.status(), TaskStatus::Started));
+        assert_eq!(merged_task.processing_by_worker(), Some(worker_id));
+        assert_eq!(merged_task.attempt(), 1);
+    }
+
     #[test]
     fn test_merge_with_picked_task_worker_mismatch() {
         let task_id = Uuid::from_u128(1060);
@@ -5532,13 +5571,15 @@ mod tests {
             ..restored_task_fields()
         })]);
         let mut worker_job = stored_job.clone();
-        worker_job.set_task_execution_baggage(&task_id, "k", "v").unwrap();
+        let mut expected_baggage = Baggage::new();
+        expected_baggage.insert("k", "v").unwrap();
+        worker_job
+            .extend_task_execution_baggage(&task_id, expected_baggage.clone())
+            .unwrap();
         worker_job.complete_task(&task_id, Vec::new(), WORKER_ID).unwrap();
 
         stored_job.merge_with_processed_task(&worker_job, &WORKER_ID, &task_id).unwrap();
 
-        let mut expected_baggage = Baggage::new();
-        expected_baggage.insert("k", "v").unwrap();
         assert_eq!(
             stored_job.find_task(&task_id).unwrap().execution_baggage(),
             &expected_baggage

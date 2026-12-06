@@ -24,8 +24,8 @@ impl JobRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Other`] if `jobs` is empty, if any job code is empty or holds a `/` - a
-    /// code is one path segment, see [`JobCode`] - or if two definitions share a code.
+    /// Returns [`Error::Other`] if `jobs` is empty, if any job code is empty or holds a `/`, or if
+    /// two definitions share a code.
     pub(crate) fn new(jobs: Vec<JobDefinition>) -> Result<Self, Error> {
         if jobs.is_empty() {
             return Err(Error::Other("jobs cannot be empty".into()));

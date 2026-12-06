@@ -65,6 +65,23 @@ module tree *is* the architecture.
   workers exist.
 - `execution` is the only layer allowed to depend on everything below it.
 - `infra` depends on `core` only for the identifier and status types it labels metrics with.
+- **The reader only reads.** `JobStateReader` and what it returns read what workers wrote and take
+  no part in their pass. The main flow - `core`, the stored representation, `Worker` - **MUST NOT**
+  gain a state, a status, a field, a mapping, or a rule for the reader's sake. Exactly three
+  additions are allowed, and none changes what a worker writes or which rule it applies; a fourth
+  is agreed in advance:
+    - the stored representation **MAY** expose read-only accessors to the fields it carries. The
+      reader shows such a field as it was written and derives nothing from it;
+    - the stored representation **MAY** hand the reader the domain values it builds for the
+      workers, through the conversion the workers' path already calls - never through a second
+      one beside it;
+    - `core` **MAY** widen the visibility of a function that already holds a rule, leaving its
+      signature and its body as they were. Extracting a rule into a new function, or moving one to
+      another type, is a change to `core` and is agreed in advance.
+  - The two additions in the stored representation exist for the reader alone, and each says so in
+  its doc comment. What only the reader shows, like `TaskCondition`, lives in the reader and is
+  built from what `Task` exposes: the reader never adds a rule to the domain and never re-derives
+  one itself.
 
 ### Docs
 

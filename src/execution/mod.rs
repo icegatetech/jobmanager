@@ -5,7 +5,7 @@ pub mod job_handle;
 pub mod jobs_manager;
 pub mod outcome;
 pub mod scheduler;
-pub mod start_baggage;
 pub mod task_context;
+pub mod task_hook;
 pub mod worker;
 pub mod worker_pool;

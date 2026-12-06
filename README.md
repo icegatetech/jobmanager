@@ -141,39 +141,20 @@ configuration's prefix:
   and what the listing says of each object: when it was last written, and its size.
 - `list_iterations` — the same for one job.
 - `read_iteration` — one iteration, as a `JobRun` holding a `TaskRun` per task.
-  `TaskRun::condition(now)` says what a task's state means at a moment you name, by the rules the
-  workers act on: running, lease expired, retry pending, past its lifetime, and so on.
+  `JobRun::condition(task_id, now)` says what a task's state means at a moment you name, by the rules
+  the workers act on: running, deadline expired, retry pending, past its lifetime, and so on.
 
-What it never does: write, delete, take a task, or create the bucket or container — building a
-reader fails when the container is not there, whatever the configuration allows. It shares no
-client or cache with a pool, so it adds nothing to a pool's passes. It reads objects of either
-codec, each by the codec its key names. A request the store refused with a status that clears on
-its own is repeated under the configuration's retry policy, as a pool's are, so an error that
-reaches you is one no repetition cleared. Cleanup goes on deleting old iterations while you read,
-so an iteration a listing named reads as `None` once it is gone.
-
-A call that meets no failure costs the listing pages or the one read its documentation names, and
-the numbers it is held to are in the register `make quota` prints, among the scenarios a pool
-repeats.
+Its guarantees - what it never does, what a call costs, how a refused request is repeated - are on
+`JobStateReader`'s own documentation.
 
 ## Baggage
 
-A task carries a baggage: text key-value entries the crate stores with the task and hands back
-through `TaskRun::baggage`, but never reads. Three moments write it:
+A task carries a baggage: text key-value entries the crate stores with the task and never reads.
+`TaskDefinition::with_baggage`, a start hook set with `JobsManagerBuilder::task_hook`, and
+`TaskContext::extend_task_baggage` write it; `TaskRun::baggage` reads it back. When each is saved
+and how the entries combine is on their own documentation.
 
-- **Definition** — `TaskDefinition::with_baggage`. Stored with the task from its creation, and kept
-  for the task's whole life.
-- **Start** — a hook set with `JobsManagerBuilder::start_baggage`, asked at every start of a task.
-  What it returns is saved with the write that marks the task started, so it survives a worker that
-  dies mid-execution.
-- **Execution** — `TaskContext::set_baggage`, called by the executor. Saved with the write that ends
-  the execution, whatever the task ends as; an execution that ends with no write, like one cut short
-  by a shutdown, saves nothing.
-
-Start and execution entries belong to one execution: the next start of the task drops them.
-`TaskRun::baggage` lays them over the definition's entries, so a key both hold reads as the
-execution's value. An entry past one of the `MAX_BAGGAGE_*` limits is refused with an error, never
-dropped silently.
+The [`task_baggage`](examples/task_baggage.rs) example writes all three and reads them back.
 
 ## Features
 
@@ -204,7 +185,7 @@ Without that feature the `opentelemetry` dependency is absent from your tree whi
 measurement still reaches a sink of your own.
 
 To link a task to the trace its execution runs in, return the trace id from a start hook set with
-`.start_baggage(...)`, and read it back with `TaskRun::baggage`.
+`.task_hook(...)`, and read it back with `TaskRun::baggage`.
 
 ## Status
 

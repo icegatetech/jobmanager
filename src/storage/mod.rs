@@ -38,6 +38,15 @@ pub(crate) enum StorageError {
     #[error("job not found: {0}")]
     NotFound(String),
 
+    /// The bucket or container itself is missing, where the provider tells it from a missing
+    /// object: the state is not gone, the store holding it is.
+    ///
+    /// Google Cloud Storage answers a missing bucket and a missing object alike, so `GcsBackend`
+    /// never returns it.
+    #[cfg(any(feature = "storage-s3", feature = "storage-azure"))]
+    #[error("container not found: {0}")]
+    ContainerNotFound(String),
+
     #[error("concurrent modification detected: {0}")]
     ConcurrentModification(String),
 

@@ -1289,6 +1289,128 @@ impl Storage for SaveRefusingStorage {
     }
 }
 
+/// Storage double that lets a rival worker start the caller's task, exactly once, right before the
+/// save carrying the caller's own start of it.
+///
+/// The rival starts the task through the production API, so the caller's save is refused and the
+/// merge that follows meets the task held by another worker - a start lost to a rival, which
+/// `ContendingStorage` cannot produce, since its interference leaves the owner untouched.
+pub struct StartStealingStorage {
+    inner: Arc<dyn Storage>,
+    rival_worker_id: Uuid,
+    is_interference_pending: AtomicBool,
+    interference_failure: OnceLock<String>,
+    interferences: AtomicU64,
+}
+
+impl StartStealingStorage {
+    pub fn new(inner: Arc<dyn Storage>, rival_worker_id: Uuid) -> Self {
+        Self {
+            inner,
+            rival_worker_id,
+            is_interference_pending: AtomicBool::new(true),
+            interference_failure: OnceLock::new(),
+            interferences: AtomicU64::new(0),
+        }
+    }
+
+    /// How many times the rival really started the task ahead of its caller, so a test can prove
+    /// its fixture reached the lost start it asserts on.
+    pub fn interferences(&self) -> u64 {
+        self.interferences.load(Ordering::SeqCst)
+    }
+
+    /// Why the interference could not happen, if it could not. A test asserts on this before
+    /// anything else: a fixture that broke otherwise shows up only as a start that was not lost.
+    pub fn interference_failure(&self) -> Option<&str> {
+        self.interference_failure.get().map(String::as_str)
+    }
+
+    /// Records a broken expectation of the fixture and turns it into an error the worker reports,
+    /// rather than a panic inside the worker.
+    fn refuse_interference(&self, reason: String) -> StorageError {
+        let _ = self.interference_failure.set(reason.clone());
+        StorageError::Other(reason)
+    }
+
+    /// Picks and starts the stored task as the rival, then stores it, which moves the version the
+    /// caller read.
+    async fn start_task_as_rival(&self, job_code: &JobCode, cancel_token: &CancellationToken) -> StorageResult<()> {
+        let mut stored = self.inner.get_job(job_code, cancel_token).await?;
+        let task_id = match stored.pick_task_to_execute(&self.rival_worker_id) {
+            Ok(TaskPickup::Ready(task_id)) => task_id,
+            Ok(pickup) => {
+                return Err(self.refuse_interference(format!(
+                    "the fixture must leave the rival the task to start, got {pickup:?}"
+                )));
+            }
+            Err(error) => {
+                return Err(self.refuse_interference(format!(
+                    "the rival must be able to pick in the stored iteration: {error}"
+                )));
+            }
+        };
+        if let Err(error) = stored.start_task(&task_id, self.rival_worker_id) {
+            return Err(self.refuse_interference(format!("a pickable task must start: {error}")));
+        }
+        self.inner.save_job(&mut stored, cancel_token).await?;
+
+        self.interferences.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Storage for StartStealingStorage {
+    async fn get_job(&self, job_code: &JobCode, cancel_token: &CancellationToken) -> StorageResult<Job> {
+        self.inner.get_job(job_code, cancel_token).await
+    }
+
+    async fn get_job_by_meta(&self, job_meta: &JobMeta, cancel_token: &CancellationToken) -> StorageResult<Job> {
+        self.inner.get_job_by_meta(job_meta, cancel_token).await
+    }
+
+    async fn find_job_meta(&self, job_code: &JobCode, cancel_token: &CancellationToken) -> StorageResult<JobMeta> {
+        self.inner.find_job_meta(job_code, cancel_token).await
+    }
+
+    async fn get_changed_job(
+        &self,
+        job_meta: &JobMeta,
+        cancel_token: &CancellationToken,
+    ) -> StorageResult<Option<Job>> {
+        self.inner.get_changed_job(job_meta, cancel_token).await
+    }
+
+    async fn save_job(&self, job: &mut Job, cancel_token: &CancellationToken) -> StorageResult<()> {
+        let is_start = job.tasks_as_iter().any(|task| task.status() == &TaskStatus::Started);
+        if is_start && self.is_interference_pending.swap(false, Ordering::SeqCst) {
+            self.start_task_as_rival(job.code(), cancel_token).await?;
+        }
+        self.inner.save_job(job, cancel_token).await
+    }
+
+    async fn list_job_outdated_iterations(
+        &self,
+        job_code: &JobCode,
+        retention_boundary: u64,
+        cancel_token: &CancellationToken,
+    ) -> StorageResult<Vec<u64>> {
+        self.inner
+            .list_job_outdated_iterations(job_code, retention_boundary, cancel_token)
+            .await
+    }
+
+    async fn delete_job_iterations(
+        &self,
+        job_code: &JobCode,
+        iter_nums: &[u64],
+        cancel_token: &CancellationToken,
+    ) -> StorageResult<()> {
+        self.inner.delete_job_iterations(job_code, iter_nums, cancel_token).await
+    }
+}
+
 /// Storage double standing in for a backend that ignores `If-None-Match`: a conditional read of an
 /// unmoved state comes back carrying the state itself rather than nothing. What is lost is the
 /// saving, not the correctness - which is what a test using this double is for.

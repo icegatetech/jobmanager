@@ -160,15 +160,15 @@ pub use crate::core::error::{Error, Result, TaskError};
 pub use crate::core::job::{DEFAULT_ITERATION_RETENTION, IterationVerdict, JobCode, JobStatus, TaskLimits};
 pub use crate::core::task::{
     DEFAULT_LIFETIME_MULTIPLIER, DEFAULT_MAX_ATTEMPTS, DependencyTolerance, FAILED_TASK_RETRY_PAUSE, ImmutableTask,
-    SkipCause, TaskCode, TaskCondition, TaskDefinition, TaskRef, TaskResolution, TaskRetry, TaskStatus,
+    SkipCause, TaskCode, TaskDefinition, TaskRef, TaskResolution, TaskRetry, TaskStatus,
 };
 pub use crate::execution::builder::{JobBuilder, JobsManagerBuilder};
 pub use crate::execution::executor::{TaskExecutor, TaskOutcome, TaskResult, task_fn};
 pub use crate::execution::job_cleaner::JobCleanerConfig;
 pub use crate::execution::job_handle::JobHandle;
 pub use crate::execution::jobs_manager::{JobsManager, JobsManagerHandle};
-pub use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 pub use crate::execution::task_context::TaskContext;
+pub use crate::execution::task_hook::{TaskHook, TaskStartContext};
 pub use crate::infra::metrics::{MetricsSink, NoopMetrics};
 #[cfg(feature = "metrics-otel")]
 pub use crate::infra::metrics_otel::OtelMetrics;
@@ -177,7 +177,7 @@ pub use crate::infra::retrier::RetrierConfig;
 pub use crate::storage::azure::AzureConfig;
 #[cfg(feature = "storage-gcs")]
 pub use crate::storage::gcs::GcsConfig;
-pub use crate::storage::reader::{IterationListing, JobListing, JobRun, JobStateReader, TaskRun};
+pub use crate::storage::reader::{IterationListing, JobListing, JobRun, JobStateReader, TaskCondition, TaskRun};
 #[cfg(feature = "storage-s3")]
 pub use crate::storage::s3::S3Config;
 pub use crate::storage::state_codec::JobStateCodecKind;

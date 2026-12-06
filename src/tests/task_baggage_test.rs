@@ -15,7 +15,7 @@ use super::common::provider_harness::ProviderHarness;
 use super::common::storage_wrapper::ContendedSave;
 use super::common::stored_run::{
     CODECS, StartNamingHook, build_job_definition, build_reader, build_state_prefix, read_newest_iteration,
-    start_contended_pool, start_pool, start_pool_with_start_baggage,
+    start_contended_pool, start_pool, start_pool_with_task_hook,
 };
 use super::common::waiting::wait_until;
 use crate::core::baggage::{Baggage, BaggageError};
@@ -23,8 +23,8 @@ use crate::core::error::Error;
 use crate::core::job::{JobCode, JobDefinition, JobDefinitionId, TaskLimits};
 use crate::core::task::{SkipCause, TaskCode, TaskDefinition, TaskRetry, TaskStatus};
 use crate::execution::executor::{TaskOutcome, TaskResult, task_fn};
-use crate::execution::start_baggage::{StartingTask, TaskStartBaggage};
 use crate::execution::task_context::TaskContext;
+use crate::execution::task_hook::{TaskHook, TaskStartContext};
 use crate::infra::metrics::NoopMetrics;
 use crate::storage::reader::{IterationListing, TaskRun};
 use crate::storage::state_codec::JobStateCodecKind;
@@ -43,8 +43,8 @@ struct AttemptCountingHook {
     calls: AtomicU32,
 }
 
-impl TaskStartBaggage for AttemptCountingHook {
-    fn collect_start_baggage(&self, _task: &StartingTask<'_>) -> Baggage {
+impl TaskHook for AttemptCountingHook {
+    fn collect_start_baggage(&self, _task: &TaskStartContext<'_>) -> Baggage {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let mut baggage = Baggage::new();
         baggage
@@ -64,8 +64,8 @@ struct SpanRecordingHook {
     seen_spans: Mutex<Vec<(Option<&'static str>, bool)>>,
 }
 
-impl TaskStartBaggage for SpanRecordingHook {
-    fn collect_start_baggage(&self, task: &StartingTask<'_>) -> Baggage {
+impl TaskHook for SpanRecordingHook {
+    fn collect_start_baggage(&self, task: &TaskStartContext<'_>) -> Baggage {
         let execution_span = task.execution_span();
         let is_current = execution_span.id().is_some() && tracing::Span::current().id() == execution_span.id();
         self.seen_spans
@@ -103,12 +103,12 @@ async fn run_start_baggage_is_stored_with_the_save_that_starts_the_task(
             vec![TaskDefinition::new(TaskCode::new("held"), TASK_TIMEOUT)],
             &executor,
         )?;
-        let mut manager_env = start_pool_with_start_baggage(
+        let mut manager_env = start_pool_with_task_hook(
             harness,
             &state_prefix,
             codec,
             job_def,
-            Arc::clone(&hook) as Arc<dyn TaskStartBaggage>,
+            Arc::clone(&hook) as Arc<dyn TaskHook>,
         )
         .await?;
         wait_until(|| is_executing.load(Ordering::SeqCst), "the executor runs the task").await?;
@@ -122,8 +122,10 @@ async fn run_start_baggage_is_stored_with_the_save_that_starts_the_task(
         manager_env.stop().await;
         let run = read_result?;
 
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             task.status(),
@@ -173,12 +175,12 @@ async fn run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution
             vec![TaskDefinition::new(TaskCode::new("flaky"), TASK_TIMEOUT).with_max_attempts(3)],
             &executor,
         )?;
-        let mut manager_env = start_pool_with_start_baggage(
+        let mut manager_env = start_pool_with_task_hook(
             harness,
             &state_prefix,
             codec,
             job_def,
-            Arc::clone(&hook) as Arc<dyn TaskStartBaggage>,
+            Arc::clone(&hook) as Arc<dyn TaskHook>,
         )
         .await?;
         manager_env.wait_for_all_jobs_completion(COMPLETION_TIMEOUT).await?;
@@ -193,8 +195,9 @@ async fn run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution
             "{} {codec:?}: the hook must be asked by both starts",
             harness.provider_name()
         );
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             (task.status(), task.attempt()),
@@ -233,8 +236,10 @@ async fn run_a_pool_without_a_hook_stores_no_start_baggage(
 
         let run = read_newest_iteration(&reader, &job_code).await?;
 
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             task.status(),
@@ -267,12 +272,12 @@ async fn run_the_hook_sees_the_execution_span(harness: &dyn ProviderHarness) -> 
             vec![TaskDefinition::new(TaskCode::new("spanned"), TASK_TIMEOUT)],
             &executor,
         )?;
-        let mut manager_env = start_pool_with_start_baggage(
+        let mut manager_env = start_pool_with_task_hook(
             harness,
             &state_prefix,
             codec,
             job_def,
-            Arc::clone(&hook) as Arc<dyn TaskStartBaggage>,
+            Arc::clone(&hook) as Arc<dyn TaskHook>,
         )
         .await?;
         manager_env.wait_for_all_jobs_completion(COMPLETION_TIMEOUT).await?;
@@ -297,6 +302,11 @@ fn build_entries(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// A baggage of `entries`, held to the limits a consumer's baggage is held to.
+fn build_baggage(entries: &[(&str, &str)]) -> Result<Baggage, BaggageError> {
+    Baggage::try_from(build_entries(entries))
+}
+
 /// Runs `job_def`, whose one iteration plans one task, to its end on a pool whose starts a
 /// [`StartNamingHook`] names, and reads that task back.
 async fn run_the_only_task_to_its_end(
@@ -306,7 +316,7 @@ async fn run_the_only_task_to_its_end(
     job_def: JobDefinition,
 ) -> Result<TaskRun, Box<dyn std::error::Error>> {
     let job_code = job_def.code().clone();
-    let mut manager_env = start_pool_with_start_baggage(
+    let mut manager_env = start_pool_with_task_hook(
         harness,
         state_prefix,
         codec,
@@ -320,10 +330,12 @@ async fn run_the_only_task_to_its_end(
 
     let run = read_newest_iteration(&reader, &job_code).await?;
 
-    let [task] = run.tasks() else {
-        return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+    let tasks = run.tasks().collect::<Vec<_>>();
+
+    let [task] = tasks.as_slice() else {
+        return Err(format!("one task was planned, read {}", tasks.len()).into());
     };
-    Ok(task.clone())
+    Ok((*task).clone())
 }
 
 /// How the executor of [`run_executor_baggage_is_saved_with_the_write_ending_its_execution`] ends
@@ -352,7 +364,7 @@ impl ExecutionEnding {
         match self {
             Self::Completion => Ok(TaskOutcome::Completed(Vec::new())),
             Self::DeferredCompletion => {
-                ctx.job().complete_task(ctx.id(), Vec::new())?;
+                ctx.job().complete_task(ctx.task().id(), Vec::new())?;
                 Ok(TaskOutcome::Deferred)
             }
             Self::Failure => Err(Error::Other("refused on purpose".to_string()).into()),
@@ -398,7 +410,7 @@ async fn run_executor_baggage_is_saved_with_the_write_ending_its_execution(
     let job_code = JobCode::new("executor_baggage_job");
     let (key, value) = ending.executor_entry();
     let executor = task_fn(move |ctx| async move {
-        ctx.set_baggage(key, value)?;
+        ctx.extend_task_baggage(build_baggage(&[(key, value)])?)?;
         ending.end_execution(&ctx)
     });
     for codec in CODECS {
@@ -441,7 +453,7 @@ async fn run_a_cancelled_execution_saves_no_baggage(
         let executor = task_fn(move |ctx| {
             let is_executing = Arc::clone(&is_executing_for_executor);
             async move {
-                ctx.set_baggage("seen", "1")?;
+                ctx.extend_task_baggage(build_baggage(&[("seen", "1")])?)?;
                 is_executing.store(true, Ordering::SeqCst);
                 ctx.cancel_token().cancelled().await;
                 Ok(TaskOutcome::Cancelled)
@@ -452,7 +464,7 @@ async fn run_a_cancelled_execution_saves_no_baggage(
             vec![TaskDefinition::new(TaskCode::new("held"), TASK_TIMEOUT)],
             &executor,
         )?;
-        let mut manager_env = start_pool_with_start_baggage(
+        let mut manager_env = start_pool_with_task_hook(
             harness,
             &state_prefix,
             codec,
@@ -470,8 +482,9 @@ async fn run_a_cancelled_execution_saves_no_baggage(
 
         let reader = build_reader(harness, &state_prefix, Arc::new(NoopMetrics)).await?;
         let run = read_newest_iteration(&reader, &job_code).await?;
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             task.status(),
@@ -506,9 +519,10 @@ async fn run_a_closed_handle_refuses_baggage(harness: &dyn ProviderHarness) -> R
             let release = Arc::clone(&release_for_executor);
             let late_call_reports = late_call_reports.clone();
             async move {
+                let late_baggage = build_baggage(&[("late", "1")])?;
                 tokio::spawn(async move {
                     release.notified().await;
-                    let _ = late_call_reports.send(ctx.set_baggage("late", "1")).await;
+                    let _ = late_call_reports.send(ctx.extend_task_baggage(late_baggage)).await;
                 });
                 Ok(TaskOutcome::Completed(Vec::new()))
             }
@@ -518,7 +532,7 @@ async fn run_a_closed_handle_refuses_baggage(harness: &dyn ProviderHarness) -> R
             vec![TaskDefinition::new(TaskCode::new("escaping"), TASK_TIMEOUT)],
             &executor,
         )?;
-        let mut manager_env = start_pool_with_start_baggage(
+        let mut manager_env = start_pool_with_task_hook(
             harness,
             &state_prefix,
             codec,
@@ -542,8 +556,9 @@ async fn run_a_closed_handle_refuses_baggage(harness: &dyn ProviderHarness) -> R
         );
         let reader = build_reader(harness, &state_prefix, Arc::new(NoopMetrics)).await?;
         let run = read_newest_iteration(&reader, &job_code).await?;
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             task.baggage(),
@@ -556,21 +571,31 @@ async fn run_a_closed_handle_refuses_baggage(harness: &dyn ProviderHarness) -> R
     Ok(())
 }
 
-/// An entry past a limit is refused to the executor with the limit it passes, and refused alone: the
-/// entry at the limit is kept, and the execution still ends as its executor decides.
-async fn run_an_oversized_entry_is_refused_to_the_executor(
+/// An extension that would take the execution baggage past the total is refused to the executor
+/// whole: none of its entries is kept, though each would have fitted alone. The extension before it
+/// is kept, and the execution still ends as its executor decides.
+async fn run_an_extension_past_the_total_is_refused_to_the_executor(
     harness: &dyn ProviderHarness,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let job_code = JobCode::new("oversized_baggage_job");
     let value_at_limit = "v".repeat(256);
+    // 5 entries of a longest key and a longest value: 1920 bytes, a baggage of its own, which the
+    // 282 bytes of the start entry and the entry at the limit take past the total of 2048.
+    let keys_past_total: Vec<String> = (0..5).map(|position| format!("{position:0>128}")).collect();
+    let entries_past_total: Vec<(&str, &str)> = keys_past_total
+        .iter()
+        .map(|key| (key.as_str(), value_at_limit.as_str()))
+        .collect();
     for codec in CODECS {
         let state_prefix = build_state_prefix("oversized-baggage", codec);
         let entry_results = Arc::new(Mutex::new(Vec::new()));
         let entry_results_for_executor = Arc::clone(&entry_results);
+        let at_limit = build_baggage(&[("at_limit", value_at_limit.as_str())])?;
+        let past_total = build_baggage(&entries_past_total)?;
         let executor = task_fn(move |ctx| {
             entry_results_for_executor.lock().extend([
-                ctx.set_baggage("at_limit", &"v".repeat(256)),
-                ctx.set_baggage("past_limit", &"v".repeat(257)),
+                ctx.extend_task_baggage(at_limit.clone()),
+                ctx.extend_task_baggage(past_total.clone()),
             ]);
             async { Ok(TaskOutcome::Completed(Vec::new())) }
         });
@@ -583,8 +608,8 @@ async fn run_an_oversized_entry_is_refused_to_the_executor(
         let task = run_the_only_task_to_its_end(harness, &state_prefix, codec, job_def).await?;
 
         let entry_results = std::mem::take(&mut *entry_results.lock());
-        let [at_limit_result, past_limit_result] = entry_results.as_slice() else {
-            return Err(format!("one execution adds two entries, got {entry_results:?}").into());
+        let [at_limit_result, past_total_result] = entry_results.as_slice() else {
+            return Err(format!("one execution makes two extensions, got {entry_results:?}").into());
         };
         assert!(
             at_limit_result.is_ok(),
@@ -593,10 +618,10 @@ async fn run_an_oversized_entry_is_refused_to_the_executor(
         );
         assert!(
             matches!(
-                past_limit_result,
-                Err(Error::Baggage(BaggageError::ValueTooLong { bytes: 257, .. }))
+                past_total_result,
+                Err(Error::Baggage(BaggageError::TooLarge { bytes: 2202 }))
             ),
-            "{} {codec:?}: {past_limit_result:?}",
+            "{} {codec:?}: {past_total_result:?}",
             harness.provider_name()
         );
         assert_eq!(
@@ -626,7 +651,9 @@ async fn run_the_executor_names_its_run(harness: &dyn ProviderHarness) -> Result
         let named_runs = Arc::new(Mutex::new(Vec::new()));
         let named_runs_for_executor = Arc::clone(&named_runs);
         let executor = task_fn(move |ctx| {
-            named_runs_for_executor.lock().push((ctx.job_code().clone(), ctx.iter_num()));
+            named_runs_for_executor
+                .lock()
+                .push((ctx.job_code().clone(), ctx.job_iter_num()));
             async { Ok(TaskOutcome::Completed(Vec::new())) }
         });
         let job_def = build_job_definition(
@@ -683,7 +710,7 @@ async fn run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before
             let release = Arc::clone(&release_for_executor);
             async move {
                 if executions.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ctx.set_baggage("first_execution", "1")?;
+                    ctx.extend_task_baggage(build_baggage(&[("first_execution", "1")])?)?;
                     return Err(Error::Other("refused on purpose".to_string()).into());
                 }
                 is_retry_executing.store(true, Ordering::SeqCst);
@@ -708,8 +735,10 @@ async fn run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before
         manager_env.stop().await;
         let run = read_result?;
 
-        let [task] = run.tasks() else {
-            return Err(format!("one task was planned, read {}", run.tasks().len()).into());
+        let tasks = run.tasks().collect::<Vec<_>>();
+
+        let [task] = tasks.as_slice() else {
+            return Err(format!("one task was planned, read {}", tasks.len()).into());
         };
         assert_eq!(
             (task.status(), task.attempt()),
@@ -730,7 +759,7 @@ async fn run_an_executor_entry_replaces_the_start_entry_of_its_key(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let job_code = JobCode::new("replacing_baggage_job");
     let executor = task_fn(|ctx| async move {
-        ctx.set_baggage("started", "by the executor")?;
+        ctx.extend_task_baggage(build_baggage(&[("started", "by the executor")])?)?;
         Ok(TaskOutcome::Completed(Vec::new()))
     });
     for codec in CODECS {
@@ -831,9 +860,13 @@ async fn run_an_added_task_carries_its_definition_baggage(
             }
             let added_task = run
                 .tasks()
-                .iter()
                 .find(|task| task.code().as_str() == ADDED_TASK_CODE)
-                .ok_or_else(|| format!("{context}: the added task is stored, read {:?}", run.tasks()))?;
+                .ok_or_else(|| {
+                    format!(
+                        "{context}: the added task is stored, read {:?}",
+                        run.tasks().collect::<Vec<_>>()
+                    )
+                })?;
             assert_eq!(added_task.status(), &TaskStatus::Completed, "{context}");
             assert_eq!(
                 added_task.baggage(),
@@ -854,7 +887,7 @@ mod on_s3 {
         run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution,
         run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before,
         run_an_added_task_carries_its_definition_baggage, run_an_executor_entry_replaces_the_start_entry_of_its_key,
-        run_an_oversized_entry_is_refused_to_the_executor,
+        run_an_extension_past_the_total_is_refused_to_the_executor,
         run_executor_baggage_is_saved_with_the_write_ending_its_execution,
         run_start_baggage_is_stored_with_the_save_that_starts_the_task, run_the_executor_names_its_run,
         run_the_hook_sees_the_execution_span,
@@ -963,9 +996,9 @@ mod on_s3 {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_oversized_entry_is_refused_to_the_executor_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+    async fn an_extension_past_the_total_is_refused_to_the_executor_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_oversized_entry_is_refused_to_the_executor(&S3ProviderHarness::start().await?).await
+        run_an_extension_past_the_total_is_refused_to_the_executor(&S3ProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -991,7 +1024,7 @@ mod on_azure {
         run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution,
         run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before,
         run_an_added_task_carries_its_definition_baggage, run_an_executor_entry_replaces_the_start_entry_of_its_key,
-        run_an_oversized_entry_is_refused_to_the_executor,
+        run_an_extension_past_the_total_is_refused_to_the_executor,
         run_executor_baggage_is_saved_with_the_write_ending_its_execution,
         run_start_baggage_is_stored_with_the_save_that_starts_the_task, run_the_executor_names_its_run,
         run_the_hook_sees_the_execution_span,
@@ -1101,9 +1134,10 @@ mod on_azure {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_oversized_entry_is_refused_to_the_executor_on_azure() -> Result<(), Box<dyn std::error::Error>> {
+    async fn an_extension_past_the_total_is_refused_to_the_executor_on_azure() -> Result<(), Box<dyn std::error::Error>>
+    {
         crate::tests::common::init_tracing();
-        run_an_oversized_entry_is_refused_to_the_executor(&AzureProviderHarness::start().await?).await
+        run_an_extension_past_the_total_is_refused_to_the_executor(&AzureProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1129,7 +1163,7 @@ mod on_gcs {
         run_a_retried_task_holds_only_the_start_baggage_of_its_latest_execution,
         run_a_retry_does_not_carry_the_executor_baggage_of_the_execution_before,
         run_an_added_task_carries_its_definition_baggage, run_an_executor_entry_replaces_the_start_entry_of_its_key,
-        run_an_oversized_entry_is_refused_to_the_executor,
+        run_an_extension_past_the_total_is_refused_to_the_executor,
         run_executor_baggage_is_saved_with_the_write_ending_its_execution,
         run_start_baggage_is_stored_with_the_save_that_starts_the_task, run_the_executor_names_its_run,
         run_the_hook_sees_the_execution_span,
@@ -1238,9 +1272,9 @@ mod on_gcs {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_oversized_entry_is_refused_to_the_executor_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+    async fn an_extension_past_the_total_is_refused_to_the_executor_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_an_oversized_entry_is_refused_to_the_executor(&GcsProviderHarness::start().await?).await
+        run_an_extension_past_the_total_is_refused_to_the_executor(&GcsProviderHarness::start().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
