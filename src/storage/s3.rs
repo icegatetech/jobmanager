@@ -13,6 +13,7 @@ use aws_sdk_s3::{
     types::{Delete, ObjectIdentifier},
 };
 use aws_types::{SdkConfig, service_config::ServiceConfigKey};
+use chrono::DateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -24,7 +25,7 @@ use crate::storage::backend::{
     normalize_etag, send_request,
 };
 use crate::storage::object_storage::ObjectStorage;
-use crate::storage::paths::{DEFAULT_STATE_PREFIX, JobPaths};
+use crate::storage::paths::{CodecStateObjectKeys, DEFAULT_STATE_PREFIX};
 use crate::storage::s3_error::{S3Failure, classify_delete_failures, map_s3_error};
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, StorageError, StorageResult};
@@ -181,8 +182,9 @@ impl S3Config {
         self
     }
 
-    /// Keys one cleanup `LIST` asks for. Defaults to 1000, which is the maximum a single
-    /// `ListObjectsV2` response carries; lower it only to bound the size of a single response.
+    /// Keys one `LIST` of cleanup or of a [`JobStateReader`](crate::JobStateReader) asks for.
+    /// Defaults to 1000, which is the maximum a single `ListObjectsV2` response carries; lower it
+    /// only to bound the size of a single response.
     ///
     /// # Errors
     ///
@@ -223,12 +225,16 @@ impl S3Config {
         self.is_container_creation_allowed = is_container_creation_allowed;
         self
     }
+
+    pub(crate) fn into_state_prefix(self) -> String {
+        self.state_prefix
+    }
 }
 
 /// Builds the SDK client configuration a pool reaches the store through, from what `loader` reads -
 /// `aws_config::defaults` in production, which is also where the default credential chain looks.
 ///
-/// Kept out of [`S3Backend::build`], which reaches the endpoint to check the bucket: the
+/// Kept out of [`S3Backend::connect`], which reaches the endpoint to check the bucket: the
 /// configuration is otherwise unobservable without a store to talk to. Logs the endpoint the client
 /// addresses, which is only known once the configuration is loaded.
 async fn build_client_config(config: &S3Config, loader: aws_config::ConfigLoader) -> Result<aws_sdk_s3::Config, Error> {
@@ -317,19 +323,16 @@ pub(crate) struct S3Backend {
 impl S3Backend {
     /// Connects to `config.endpoint`, or to the one the SDK resolves when it names none, makes sure
     /// `config.bucket_name` is reachable - creating it when it is missing and
-    /// `config.is_container_creation_allowed` allows it - and hands out the storage built over the
-    /// bucket.
+    /// `config.is_container_creation_allowed` allows it - and hands out the backend over the bucket,
+    /// every request it sends reported to `metrics`, with the retry policy `config.retrier_config`
+    /// names for the calls that retry.
     ///
-    /// The check and the creation are retried per `config.retrier_config`; a persistent failure
-    /// (including one from a concurrent creator returning a non-409 error, and a missing bucket the
-    /// configuration forbids creating) is returned as [`Error::Other`](crate::Error::Other).
-    pub(crate) async fn build(
-        config: S3Config,
-        registry: Arc<dyn JobDefinitionRegistry>,
-        metrics: Arc<dyn MetricsSink>,
-    ) -> Result<ObjectStorage<Self>, Error> {
+    /// The check and the creation are retried per that policy; a persistent failure (including one
+    /// from a concurrent creator returning a non-409 error, and a missing bucket the configuration
+    /// forbids creating) is returned as [`Error::Other`](crate::Error::Other).
+    pub(crate) async fn connect(config: &S3Config, metrics: Arc<dyn MetricsSink>) -> Result<(Self, Retrier), Error> {
         let client = Client::from_conf(
-            build_client_config(&config, aws_config::defaults(aws_config::BehaviorVersion::latest())).await?,
+            build_client_config(config, aws_config::defaults(aws_config::BehaviorVersion::latest())).await?,
         );
 
         // TODO(med): add check that conditional requests work for specific S3.
@@ -400,20 +403,31 @@ impl S3Backend {
             .await
             .map_err(|e| Error::Other(format!("Failed to init bucket: {e}")))?;
 
-        let codec = config.job_state_codec.build();
-        let state_object_keys = JobPaths::new(config.state_prefix, codec.as_ref());
+        let store = Self {
+            client,
+            bucket_name: config.bucket_name.clone(),
+            content_type: config.job_state_codec.codec().content_type(),
+            metrics,
+            list_page_size: config.list_page_size,
+            delete_batch_size: config.delete_batch_size,
+            request_timeout,
+        };
+
+        Ok((store, retrier))
+    }
+
+    /// Connects as [`S3Backend::connect`] does and hands out the storage built over the bucket.
+    pub(crate) async fn build(
+        config: S3Config,
+        registry: Arc<dyn JobDefinitionRegistry>,
+        metrics: Arc<dyn MetricsSink>,
+    ) -> Result<ObjectStorage<Self>, Error> {
+        let (store, retrier) = Self::connect(&config, metrics).await?;
+        let codec = config.job_state_codec.codec();
 
         Ok(ObjectStorage::new(
-            Self {
-                client,
-                bucket_name: config.bucket_name,
-                content_type: codec.content_type(),
-                metrics,
-                list_page_size: config.list_page_size,
-                delete_batch_size: config.delete_batch_size,
-                request_timeout,
-            },
-            state_object_keys,
+            store,
+            CodecStateObjectKeys::new(config.state_prefix, codec),
             codec,
             registry,
             retrier,
@@ -576,7 +590,7 @@ impl Backend for S3Backend {
     async fn get_object(
         &self,
         key: &str,
-        expected_version: &str,
+        expected_version: Option<&str>,
         cancel_token: &CancellationToken,
     ) -> StorageResult<Vec<u8>> {
         let read = self
@@ -584,7 +598,7 @@ impl Backend for S3Backend {
             .get_object()
             .bucket(&self.bucket_name)
             .key(key)
-            .if_match(expected_version);
+            .set_if_match(expected_version.map(str::to_string));
 
         send_request(
             Self::read_object(read),
@@ -649,6 +663,10 @@ impl Backend for S3Backend {
                 object.key().map(|key| ListedObject {
                     key: key.to_string(),
                     version: object.e_tag().map(normalize_etag),
+                    last_modified: object
+                        .last_modified()
+                        .and_then(|instant| DateTime::from_timestamp(instant.secs(), instant.subsec_nanos())),
+                    size: object.size().and_then(|size| u64::try_from(size).ok()),
                 })
             })
             .collect();
@@ -996,7 +1014,7 @@ mod tests {
     /// Builds a store whose S3 client answers with `response`, recording every request it makes
     /// into `metrics`.
     ///
-    /// Constructed field by field rather than through [`S3Backend::build`], which
+    /// Constructed field by field rather than through [`S3Backend::connect`], which
     /// reaches a real endpoint to check the bucket and builds a client of its own; there is no
     /// other seam for a canned response, and adding one to the production configuration for a test
     /// would be a second way to configure the same thing.
@@ -1022,7 +1040,7 @@ mod tests {
         S3Backend {
             client: Client::from_conf(s3_config),
             bucket_name: "jobs".to_string(),
-            content_type: JobStateCodecKind::Json.build().content_type(),
+            content_type: JobStateCodecKind::Json.codec().content_type(),
             metrics,
             list_page_size: DEFAULT_LIST_PAGE_SIZE,
             delete_batch_size: DEFAULT_DELETE_BATCH_SIZE,
@@ -1032,7 +1050,7 @@ mod tests {
 
     /// Builds a store pointed at `endpoint` field by field, reaching it over a real connection.
     ///
-    /// Constructed this way rather than through [`S3Backend::build`], which checks the bucket before
+    /// Constructed this way rather than through [`S3Backend::connect`], which checks the bucket before
     /// handing one out and therefore cannot be reached against an endpoint that answers nothing;
     /// adding a way past that check to the production path would be a second way to configure the
     /// same thing.
@@ -1049,7 +1067,7 @@ mod tests {
         S3Backend {
             client: Client::from_conf(s3_config),
             bucket_name: "jobs".to_string(),
-            content_type: JobStateCodecKind::Json.build().content_type(),
+            content_type: JobStateCodecKind::Json.codec().content_type(),
             metrics,
             list_page_size: DEFAULT_LIST_PAGE_SIZE,
             delete_batch_size: DEFAULT_DELETE_BATCH_SIZE,
@@ -1093,11 +1111,11 @@ mod tests {
 
     /// The storage a case reaching `Storage` goes through, over `store`.
     fn build_storage_over(store: S3Backend) -> ObjectStorage<S3Backend> {
-        let codec = JobStateCodecKind::Json.build();
+        let codec = JobStateCodecKind::Json.codec();
 
         ObjectStorage::new(
             store,
-            JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec.as_ref()),
+            CodecStateObjectKeys::new(DEFAULT_STATE_PREFIX.to_string(), codec),
             codec,
             Arc::new(UnusedJobRegistry),
             Retrier::new(RetrierConfig::default()),
@@ -1195,6 +1213,50 @@ mod tests {
                  <Error><Code>Scripted</Code><Message>scripted failure</Message></Error>",
             ))
             .expect("the scripted response must build")
+    }
+
+    /// The `404` S3 answers with, its error document naming `code`.
+    fn build_not_found_response(code: &str) -> http::Response<SdkBody> {
+        http::Response::builder()
+            .status(404)
+            .header("content-type", "application/xml")
+            .body(SdkBody::from(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <Error><Code>{code}</Code><Message>scripted failure</Message></Error>"
+            )))
+            .expect("the scripted response must build")
+    }
+
+    /// A `404` naming the bucket is the store gone, and one naming the key is the object gone: a
+    /// reader tells an iteration cleanup deleted from a bucket removed under it by this alone.
+    ///
+    /// Checked by breaking it: mapping every `404` through the status table reads `NoSuchBucket`
+    /// as `NotFound`.
+    #[tokio::test]
+    async fn a_missing_bucket_is_told_from_a_missing_key() {
+        for (code, is_container_gone) in [("NoSuchBucket", true), ("NoSuchKey", false)] {
+            let store = build_store_answering(build_not_found_response(code));
+
+            let error = store
+                .get_object(
+                    "jobs/job/state-00000000000000000001.json",
+                    None,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect_err("a 404 must not read as an object");
+
+            assert_eq!(
+                matches!(error, StorageError::ContainerNotFound(_)),
+                is_container_gone,
+                "{code}: {error:?}"
+            );
+            assert_eq!(
+                matches!(error, StorageError::NotFound(_)),
+                !is_container_gone,
+                "{code}: {error:?}"
+            );
+        }
     }
 
     /// A store that accepted the write and named no `ETag` leaves the worker with nothing to
@@ -1630,7 +1692,7 @@ mod tests {
 
         let started = Instant::now();
         let read_result = store
-            .get_object("jobs/job/state-1.json", "an-etag", &CancellationToken::new())
+            .get_object("jobs/job/state-1.json", Some("an-etag"), &CancellationToken::new())
             .await;
         let elapsed = started.elapsed();
 

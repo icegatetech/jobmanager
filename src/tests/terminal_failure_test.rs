@@ -106,7 +106,7 @@ async fn a_terminal_refusal_declared_through_the_handle_is_not_retried() -> Resu
             let executions = Arc::clone(&executions);
             async move {
                 executions.fetch_add(1, Ordering::SeqCst);
-                ctx.job().fail_task(ctx.id(), "decode detect input", TaskRetry::Never)?;
+                ctx.job().fail_task(ctx.task().id(), "decode detect input", TaskRetry::Never)?;
                 Ok(TaskOutcome::Deferred)
             }
         })
@@ -157,7 +157,7 @@ mod on_s3 {
     #[tokio::test]
     async fn a_terminal_refusal_is_not_retried_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_terminal_refusal_is_not_retried(&S3ProviderHarness::start().await?).await
+        run_a_terminal_refusal_is_not_retried(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -169,7 +169,7 @@ mod on_azure {
     #[tokio::test]
     async fn a_terminal_refusal_is_not_retried_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_terminal_refusal_is_not_retried(&AzureProviderHarness::start().await?).await
+        run_a_terminal_refusal_is_not_retried(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -181,6 +181,6 @@ mod on_gcs {
     #[tokio::test]
     async fn a_terminal_refusal_is_not_retried_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_terminal_refusal_is_not_retried(&GcsProviderHarness::start().await?).await
+        run_a_terminal_refusal_is_not_retried(&GcsProviderHarness::shared().await?).await
     }
 }

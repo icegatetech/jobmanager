@@ -38,7 +38,7 @@ async fn run_simple_job_execution(
     let executor = task_fn(move |ctx| {
         let executed = Arc::clone(&executed_clone);
         let task_input = Arc::clone(&task_input_clone);
-        let input = ctx.input().to_vec();
+        let input = ctx.task().get_input().to_vec();
 
         async move {
             *task_input.lock() = input;
@@ -143,7 +143,7 @@ async fn test_multi_task_sequence() -> Result<(), Box<dyn std::error::Error>> {
     let second_task_executor = task_fn(move |ctx| {
         let executed = Arc::clone(&second_executed_clone);
         let seen_input = Arc::clone(&second_input_clone);
-        let input = ctx.input().to_vec();
+        let input = ctx.task().get_input().to_vec();
 
         async move {
             executed.store(true, Ordering::SeqCst);
@@ -221,13 +221,13 @@ mod on_s3 {
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_json_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_simple_job_execution(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_cbor_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&S3ProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_simple_job_execution(&S3ProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }
 
@@ -240,13 +240,13 @@ mod on_azure {
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_json_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_simple_job_execution(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_cbor_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&AzureProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_simple_job_execution(&AzureProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }
 
@@ -259,12 +259,12 @@ mod on_gcs {
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_json_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_simple_job_execution(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_single_task_job_runs_and_is_stored_as_cbor_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_simple_job_execution(&GcsProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_simple_job_execution(&GcsProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }

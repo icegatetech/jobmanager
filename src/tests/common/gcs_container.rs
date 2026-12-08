@@ -10,6 +10,8 @@ use testcontainers::{
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
+
+use crate::tests::common::shared_container::StartedContainer;
 /// Bucket the readiness probe asks about. It is never created, so the emulator answers `404` - an
 /// answer only a started service gives, which is the point.
 const READINESS_PROBE_BUCKET: &str = "jobmanager-readiness-probe";
@@ -37,7 +39,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// backend creates the one it was pointed at, which is the branch `container_creation_test` is
 /// about.
 pub struct GcsTestContainer {
-    _container: ContainerAsync<GenericImage>,
+    container: ContainerAsync<GenericImage>,
     endpoint: String,
 }
 
@@ -92,15 +94,18 @@ impl GcsTestContainer {
             }
         }
 
-        Ok(Self {
-            _container: container,
-            endpoint,
-        })
+        Ok(Self { container, endpoint })
     }
 
     /// Host-mapped JSON API endpoint of the emulator.
     #[must_use]
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+}
+
+impl StartedContainer for GcsTestContainer {
+    fn container_id(&self) -> &str {
+        self.container.id()
     }
 }

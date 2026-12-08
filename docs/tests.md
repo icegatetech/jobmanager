@@ -13,8 +13,9 @@ production function.
   `Storage`, which are `pub(crate)`. Do not "fix" this by relocating them or by widening production
   visibility; the visibility boundary is the contract and the test location follows from it.
 - The harness already exists — use it rather than rolling your own: `ProviderHarness` (one provider
-  started for a test: the backend under test, and a probe that reads the same container without
-  going through it), `S3TestContainer`, `AzureTestContainer` and `GcsTestContainer` (start and tear
+  for a test: the backend under test, and a probe that reads the same container without going
+  through it; the store is shared by the whole test binary, the container or bucket in it is the
+  test's own), `S3TestContainer`, `AzureTestContainer` and `GcsTestContainer` (start and tear
   down the store a harness hands out), `ManagerEnv` (manager lifecycle, bounded wait, aborts workers
   on drop),
   `CountingStorage` (counts backend calls), `CountingMetrics` (counts the requests a backend was

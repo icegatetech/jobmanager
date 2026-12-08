@@ -12,6 +12,8 @@ use testcontainers::{
 };
 use tokio::net::TcpStream;
 
+use crate::tests::common::shared_container::StartedContainer;
+
 /// Container image backing the S3-compatible test object store.
 const RUSTFS_IMAGE: &str = "rustfs/rustfs";
 /// Pinned RustFS image tag. Beta software — no GA tag exists as of 2026-07-05.
@@ -25,7 +27,7 @@ const STORAGE_SECRET_KEY: &str = "rustfsadmin";
 ///
 /// The container is automatically cleaned up when this struct is dropped.
 pub struct S3TestContainer {
-    _container: ContainerAsync<GenericImage>,
+    container: ContainerAsync<GenericImage>,
     endpoint: String,
     username: String,
     password: String,
@@ -70,7 +72,7 @@ impl S3TestContainer {
         }
 
         Ok(Self {
-            _container: container,
+            container,
             endpoint,
             username: STORAGE_ACCESS_KEY.to_string(),
             password: STORAGE_SECRET_KEY.to_string(),
@@ -97,3 +99,9 @@ impl S3TestContainer {
 }
 
 // Container cleanup happens automatically when S3TestContainer is dropped.
+
+impl StartedContainer for S3TestContainer {
+    fn container_id(&self) -> &str {
+        self.container.id()
+    }
+}

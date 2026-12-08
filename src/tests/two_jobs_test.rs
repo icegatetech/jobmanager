@@ -45,7 +45,7 @@ async fn run_two_jobs_concurrent(harness: &dyn ProviderHarness) -> Result<(), Bo
     let executor = task_fn(move |ctx| {
         let primary_job_count = Arc::clone(&primary_job_count_clone);
         let secondary_job_count = Arc::clone(&secondary_job_count_clone);
-        let payload = ctx.input().to_vec();
+        let payload = ctx.task().get_input().to_vec();
 
         async move {
             match payload.as_slice() {
@@ -183,7 +183,7 @@ mod on_s3 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn two_jobs_run_side_by_side_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_two_jobs_concurrent(&S3ProviderHarness::start().await?).await
+        run_two_jobs_concurrent(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -195,7 +195,7 @@ mod on_azure {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn two_jobs_run_side_by_side_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_two_jobs_concurrent(&AzureProviderHarness::start().await?).await
+        run_two_jobs_concurrent(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -207,6 +207,6 @@ mod on_gcs {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn two_jobs_run_side_by_side_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_two_jobs_concurrent(&GcsProviderHarness::start().await?).await
+        run_two_jobs_concurrent(&GcsProviderHarness::shared().await?).await
     }
 }

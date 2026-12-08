@@ -76,7 +76,7 @@ async fn a_join_task_sums_the_outputs_of_its_dependencies() -> Result<(), Box<dy
             // A chunk reports back the number of rows it was told to process.
             j.add_task_executor(
                 "chunk",
-                task_fn(|ctx| async move { Ok(TaskOutcome::Completed(ctx.input().to_vec())) }),
+                task_fn(|ctx| async move { Ok(TaskOutcome::Completed(ctx.task().get_input().to_vec())) }),
             );
             j.add_task_executor(
                 "join",
@@ -206,7 +206,7 @@ async fn get_task_refuses_an_id_the_job_does_not_hold() -> Result<(), Box<dyn st
                     async move {
                         *reads.lock() = SoloTaskReads {
                             unknown_task_error: ctx.job().get_task(&Uuid::new_v4()).err().map(|e| e.to_string()),
-                            executing_task_code: Some(ctx.code().clone()),
+                            executing_task_code: Some(ctx.task().code().clone()),
                             is_cancelled: ctx.is_cancelled(),
                         };
                         Ok(TaskOutcome::empty())

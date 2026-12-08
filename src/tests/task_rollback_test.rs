@@ -109,7 +109,7 @@ fn self_failing_planning_executor(executions: &Arc<AtomicU32>) -> Arc<dyn TaskEx
 
             plan_tasks(&ctx)?;
             ctx.job().fail_task(
-                ctx.id(),
+                ctx.task().id(),
                 "planning refused the work deliberately",
                 TaskRetry::WhileBudgetLasts,
             )?;
@@ -137,7 +137,7 @@ fn planning_after_its_own_failure_executor(
             executions.fetch_add(1, Ordering::SeqCst);
 
             ctx.job().fail_task(
-                ctx.id(),
+                ctx.task().id(),
                 "planning refused the work deliberately",
                 TaskRetry::WhileBudgetLasts,
             )?;
@@ -164,7 +164,7 @@ fn planning_after_its_own_completion_executor(executions: &Arc<AtomicU32>) -> Ar
         async move {
             executions.fetch_add(1, Ordering::SeqCst);
 
-            ctx.job().complete_task(ctx.id(), Vec::new())?;
+            ctx.job().complete_task(ctx.task().id(), Vec::new())?;
             plan_tasks(&ctx)?;
 
             Ok(TaskOutcome::Deferred)
@@ -183,7 +183,7 @@ fn failing_after_its_own_completion_executor(executions: &Arc<AtomicU32>) -> Arc
         async move {
             executions.fetch_add(1, Ordering::SeqCst);
 
-            ctx.job().complete_task(ctx.id(), Vec::new())?;
+            ctx.job().complete_task(ctx.task().id(), Vec::new())?;
             plan_tasks(&ctx)?;
 
             Err(Error::Other("failed after reporting its result".to_string()).into())

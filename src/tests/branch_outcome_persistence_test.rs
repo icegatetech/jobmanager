@@ -177,14 +177,14 @@ mod on_s3 {
     async fn branch_outcomes_survive_the_round_trip_through_storage_json_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_branch_outcome_round_trip(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_branch_outcome_round_trip(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn branch_outcomes_survive_the_round_trip_through_storage_cbor_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_branch_outcome_round_trip(&S3ProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_branch_outcome_round_trip(&S3ProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }
 
@@ -197,14 +197,14 @@ mod on_azure {
     async fn branch_outcomes_survive_the_round_trip_through_storage_json_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_branch_outcome_round_trip(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_branch_outcome_round_trip(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn branch_outcomes_survive_the_round_trip_through_storage_cbor_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_branch_outcome_round_trip(&AzureProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_branch_outcome_round_trip(&AzureProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }
 
@@ -217,13 +217,13 @@ mod on_gcs {
     async fn branch_outcomes_survive_the_round_trip_through_storage_json_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_branch_outcome_round_trip(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_branch_outcome_round_trip(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn branch_outcomes_survive_the_round_trip_through_storage_cbor_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_branch_outcome_round_trip(&GcsProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_branch_outcome_round_trip(&GcsProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 }

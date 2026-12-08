@@ -17,7 +17,7 @@ use tracing::debug;
 use crate::core::job::{Job, JobCode};
 use crate::infra::retrier::{Retrier, RetryStep};
 use crate::storage::backend::{Backend, ListingRequest, ListingStartBound, PutCondition};
-use crate::storage::paths::JobPaths;
+use crate::storage::paths::CodecStateObjectKeys;
 use crate::storage::state::StoredJob;
 use crate::storage::state_codec::JobStateCodec;
 use crate::storage::{JobDefinitionRegistry, JobMeta, Storage, StorageError, StorageResult};
@@ -25,27 +25,27 @@ use crate::storage::{JobDefinitionRegistry, JobMeta, Storage, StorageError, Stor
 /// `Backend` over the objects `B` keeps, holding everything a provider is not allowed to decide.
 pub(crate) struct ObjectStorage<B: Backend> {
     store: B,
-    state_object_keys: JobPaths,
-    codec: Arc<dyn JobStateCodec>,
+    state_keys: CodecStateObjectKeys,
+    codec: &'static dyn JobStateCodec,
     registry: Arc<dyn JobDefinitionRegistry>,
     retrier: Retrier,
 }
 
 impl<B: Backend> ObjectStorage<B> {
-    /// Job state kept in `store` under `state_object_keys`, encoded by `codec`.
+    /// Job state kept in `store` under `codec_state_object_keys`, encoded by `codec`.
     ///
     /// Built by a backend once it has made sure its container is reachable, which is why nothing
     /// here reaches the store.
     pub(crate) const fn new(
         store: B,
-        state_object_keys: JobPaths,
-        codec: Arc<dyn JobStateCodec>,
+        state_keys: CodecStateObjectKeys,
+        codec: &'static dyn JobStateCodec,
         registry: Arc<dyn JobDefinitionRegistry>,
         retrier: Retrier,
     ) -> Self {
         Self {
             store,
-            state_object_keys,
+            state_keys,
             codec,
             registry,
             retrier,
@@ -79,14 +79,12 @@ impl<B: Backend> ObjectStorage<B> {
     /// the listed keys and not where the listing starts.
     fn build_listing_start_key(&self, job_code: &JobCode, retention_boundary: u64) -> StorageResult<String> {
         match self.store.listing_start_bound() {
-            ListingStartBound::Inclusive => {
-                Ok(self.state_object_keys.build_job_iteration_path(job_code, retention_boundary))
-            }
+            ListingStartBound::Inclusive => Ok(self.state_keys.build_iteration_key(job_code, retention_boundary)),
             ListingStartBound::Exclusive => {
                 let oldest_kept_iter_num = retention_boundary.checked_add(1).ok_or_else(|| {
                     StorageError::Other(format!("Retention boundary {retention_boundary} has no next iteration"))
                 })?;
-                Ok(self.state_object_keys.build_job_iteration_path(job_code, oldest_kept_iter_num))
+                Ok(self.state_keys.build_iteration_key(job_code, oldest_kept_iter_num))
             }
         }
     }
@@ -131,11 +129,9 @@ impl<S: Backend> Storage for ObjectStorage<S> {
         if cancel_token.is_cancelled() {
             return Err(StorageError::Cancelled);
         }
-        let key = self
-            .state_object_keys
-            .build_job_iteration_path(&job_meta.code, job_meta.iter_num);
+        let key = self.state_keys.build_iteration_key(&job_meta.code, job_meta.iter_num);
 
-        let state_bytes = self.store.get_object(&key, &job_meta.version, cancel_token).await?;
+        let state_bytes = self.store.get_object(&key, Some(&job_meta.version), cancel_token).await?;
 
         self.deserialize_job(&state_bytes, job_meta.version.as_str())
     }
@@ -145,7 +141,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
         if cancel_token.is_cancelled() {
             return Err(StorageError::Cancelled);
         }
-        let prefix = self.state_object_keys.build_job_prefix(job_code);
+        let prefix = self.state_keys.build_job_prefix(job_code);
 
         let listed_page = self
             .store
@@ -179,7 +175,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
 
         Ok(JobMeta {
             code: job_code.clone(),
-            iter_num: self.state_object_keys.parse_iter_num(&newest_object.key)?,
+            iter_num: self.state_keys.parse_iteration_key(&newest_object.key)?,
             version,
         })
     }
@@ -193,9 +189,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
         if cancel_token.is_cancelled() {
             return Err(StorageError::Cancelled);
         }
-        let key = self
-            .state_object_keys
-            .build_job_iteration_path(&job_meta.code, job_meta.iter_num);
+        let key = self.state_keys.build_iteration_key(&job_meta.code, job_meta.iter_num);
 
         let Some((version, state_bytes)) = self.store.get_changed_object(&key, &job_meta.version, cancel_token).await?
         else {
@@ -213,7 +207,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
         let is_new_iter = job.version().is_empty();
         let version = job.version().to_string();
         let serialized_state = Arc::new(self.serialize_job(job)?);
-        let key = self.state_object_keys.build_job_iteration_path(job.code(), job.iter_num());
+        let key = self.state_keys.build_iteration_key(job.code(), job.iter_num());
 
         if is_new_iter {
             debug!(
@@ -285,7 +279,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
             return Err(StorageError::Cancelled);
         }
 
-        let prefix = self.state_object_keys.build_job_prefix(job_code);
+        let prefix = self.state_keys.build_job_prefix(job_code);
         let start_key = self.build_listing_start_key(job_code, retention_boundary)?;
 
         let mut outdated_iter_nums = Vec::new();
@@ -310,7 +304,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
                 .await?;
 
             for object in listed_page.objects {
-                match self.state_object_keys.parse_iter_num(&object.key) {
+                match self.state_keys.parse_iteration_key(&object.key) {
                     Ok(iter_num) if iter_num <= retention_boundary => outdated_iter_nums.push(iter_num),
                     // Reached on a listing wider than the boundary asked for - see
                     // `ListingStartBound`. Dropping the key here is what keeps the newest state
@@ -346,7 +340,7 @@ impl<S: Backend> Storage for ObjectStorage<S> {
 
         let keys: Vec<String> = iter_nums
             .iter()
-            .map(|iter_num| self.state_object_keys.build_job_iteration_path(job_code, *iter_num))
+            .map(|iter_num| self.state_keys.build_iteration_key(job_code, *iter_num))
             .collect();
 
         self.store.delete_objects(&keys, cancel_token).await
@@ -441,7 +435,7 @@ mod tests {
         async fn get_object(
             &self,
             _key: &str,
-            _expected_version: &str,
+            _expected_version: Option<&str>,
             _cancel_token: &CancellationToken,
         ) -> StorageResult<Vec<u8>> {
             Err(StorageError::NotFound("the listed iteration is not stored".to_string()))
@@ -478,6 +472,8 @@ mod tests {
                     .map(|(key, version)| ListedObject {
                         key: key.clone(),
                         version: version.clone(),
+                        last_modified: None,
+                        size: None,
                     })
                     .collect(),
                 next_cursor: None,
@@ -512,8 +508,8 @@ mod tests {
         listing_refusals: usize,
         listing_start_bound: ListingStartBound,
     ) -> ObjectStorage<ListingBackend> {
-        let codec = JobStateCodecKind::Json.build();
-        let state_object_keys = JobPaths::new(DEFAULT_STATE_PREFIX.to_string(), codec.as_ref());
+        let codec = JobStateCodecKind::Json.codec();
+        let codec_state_object_keys = CodecStateObjectKeys::new(DEFAULT_STATE_PREFIX.to_string(), codec);
 
         ObjectStorage::new(
             ListingBackend {
@@ -522,7 +518,7 @@ mod tests {
                 listing_start_bound,
                 requested_start_keys: Mutex::new(Vec::new()),
             },
-            state_object_keys,
+            codec_state_object_keys,
             codec,
             Arc::new(UnusedJobRegistry),
             Retrier::new(RetrierConfig::default()),
@@ -624,7 +620,7 @@ mod tests {
     /// says so, because a listing wider than asked for is absorbed by the boundary check over the
     /// listed keys.
     ///
-    /// Both keys are stated literally rather than taken from `JobPaths`, which is the builder the
+    /// Both keys are stated literally rather than taken from `CodecStateObjectKeys`, which is the builder the
     /// calculation under test runs on.
     ///
     /// Checked by breaking it: swapping the two arms of `build_listing_start_key` hands each bound

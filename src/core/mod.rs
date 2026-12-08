@@ -1,3 +1,4 @@
+pub mod baggage;
 pub mod error;
 pub mod job;
 pub mod registry;

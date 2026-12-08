@@ -8,10 +8,11 @@ use super::common::counting_metrics::CountingMetrics;
 use super::common::manager_env::ManagerEnv;
 use super::common::provider_harness::{ProviderHarness, ProviderStorageRequest};
 use super::common::storage_wrapper::{ContendedSave, ContendingStorage, IterationSettlingStorage};
+use super::common::stored_run::StartNamingHook;
 use super::common::waiting::{
     CONDITION_TIMEOUT, OBSERVATION_WINDOW, measure_settled_requests, wait_until, wait_until_job_is_processed,
 };
-use super::common::{meta_of, persist_completed_iterations};
+use super::common::{UnusedJobRegistry, meta_of, persist_completed_iterations};
 use crate::core::job::{Job, JobCode, JobDefinition, JobDefinitionId, JobStatus, TaskLimits};
 use crate::core::registry::JobRegistry;
 use crate::core::task::{DependencyTolerance, TaskCode, TaskDefinition, TaskRef, TaskStatus};
@@ -20,9 +21,10 @@ use crate::execution::executor::{TaskExecutor, TaskOutcome, task_fn};
 use crate::execution::job_cleaner::{JobCleaner, JobCleanerConfig};
 use crate::execution::jobs_manager::JobsManagerConfig;
 use crate::execution::scheduler::PollSchedulerConfig;
+use crate::execution::task_hook::TaskHook;
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::storage::cached::CachedStorage;
-use crate::storage::paths::JobPaths;
+use crate::storage::paths::CodecStateObjectKeys;
 use crate::storage::state_codec::JobStateCodecKind;
 use crate::storage::{JobDefinitionRegistry, Storage};
 
@@ -100,17 +102,40 @@ fn start_pool_on_with_scheduler_config(
     job_def: JobDefinition,
     scheduler_config: PollSchedulerConfig,
 ) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
-    ManagerEnv::new(
-        Arc::new(CachedStorage::new(store, Arc::new(NoopMetrics))) as Arc<dyn Storage>,
+    start_pool_on_with_config(
+        store,
+        job_registry,
+        job_def,
         JobsManagerConfig {
             worker_count,
             scheduler_config,
-            cleaner_config: JobCleanerConfig {
-                enabled: false,
-                ..Default::default()
-            },
+            ..build_pool_config()
+        },
+    )
+}
+
+/// What every pool under test runs with besides the settings a scenario names: cleanup off, so no
+/// trim of the tail lands in a count.
+fn build_pool_config() -> JobsManagerConfig {
+    JobsManagerConfig {
+        cleaner_config: JobCleanerConfig {
+            enabled: false,
             ..Default::default()
         },
+        ..Default::default()
+    }
+}
+
+/// The pool under test, `store` behind the read cache, running with `config`.
+fn start_pool_on_with_config(
+    store: Arc<dyn Storage>,
+    job_registry: Arc<JobRegistry>,
+    job_def: JobDefinition,
+    config: JobsManagerConfig,
+) -> Result<ManagerEnv, Box<dyn std::error::Error>> {
+    ManagerEnv::new(
+        Arc::new(CachedStorage::new(store, Arc::new(NoopMetrics))) as Arc<dyn Storage>,
+        config,
         job_registry,
         vec![job_def],
     )
@@ -339,6 +364,73 @@ async fn run_running_a_single_task_job_once_costs_four_requests(
         metrics.storage_operations("PUT", "OK"),
         3,
         "creating the job, starting its task and finishing it are the only writes a single run makes"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        1,
+        "the empty store is the only state that costs a listing"
+    );
+    assert_eq!(
+        requests, 4,
+        "and nothing else is billed: no read, no rejected write, no failed request"
+    );
+    Ok(())
+}
+
+/// Run quota of the single-task run above, on a pool with a start hook: the same four requests it
+/// costs without one. The start baggage travels in the write that starts the task, so saving it
+/// costs no request of its own; the entry the stored task carries is what proves one was saved at
+/// all.
+///
+/// Checked by saving the start baggage in a write of its own after the start: a second write of the
+/// started task, and the `PUT`s go from three to four.
+async fn run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let metrics = Arc::new(CountingMetrics::default());
+    let job_code = JobCode::new("start_hook_single_run_job");
+    let job_def =
+        build_job_definition(&job_code, task_fn(|_ctx| async { Ok(TaskOutcome::empty()) }))?.with_max_iterations(1)?;
+    let probe = build_state_probe(harness, "start-hook-single-run", &job_def).await?;
+    let job_registry = Arc::new(JobRegistry::new(vec![job_def.clone()])?);
+    let store = build_measured_store(harness, "start-hook-single-run", &job_registry, &metrics).await?;
+    let env = start_pool_on_with_config(
+        store,
+        job_registry,
+        job_def,
+        JobsManagerConfig {
+            worker_count: 1,
+            scheduler_config: super::common::build_poll_schedule_config(POLL_INTERVAL, Duration::ZERO),
+            task_hook: Some(Arc::new(StartNamingHook::default()) as Arc<dyn TaskHook>),
+            ..build_pool_config()
+        },
+    )?;
+
+    env.wait_for_all_jobs_completion(CONDITION_TIMEOUT).await?;
+    let requests = measure_settled_requests(
+        || metrics.storage_operations_total(),
+        "the pool has stopped polling the job whose iteration budget is spent",
+    )
+    .await?;
+
+    let stored_job = probe.get_job(&job_code, &CancellationToken::new()).await?;
+    assert_eq!(
+        stored_job.status(),
+        &JobStatus::Completed,
+        "the budget is only about a run that reached the end of its iteration"
+    );
+    let stored_task = stored_job
+        .tasks_as_iter()
+        .next()
+        .ok_or("the stored iteration must hold its task")?;
+    assert!(
+        !stored_task.execution_baggage().is_empty(),
+        "the budget is only about a run whose start saved a baggage"
+    );
+    assert_eq!(
+        metrics.storage_operations("PUT", "OK"),
+        3,
+        "creating the job, starting its task and finishing it are the only writes a run with a start hook makes"
     );
     assert_eq!(
         metrics.storage_operations("LIST", "OK"),
@@ -1199,14 +1291,12 @@ async fn run_trimming_a_tail_of_two_iterations(
     // count and the same request numbers, and what it would have thrown away is the state the job
     // runs on. The names are read back as iteration numbers so the assertion is about iterations,
     // which is what the retention boundary is stated in.
-    let state_object_keys = JobPaths::new(
-        TRIMMED_TAIL_STATE_PREFIX.to_string(),
-        JobStateCodecKind::Json.build().as_ref(),
-    );
+    let codec_state_object_keys =
+        CodecStateObjectKeys::new(TRIMMED_TAIL_STATE_PREFIX.to_string(), JobStateCodecKind::Json.codec());
     let kept_keys = harness.read_state_keys(TRIMMED_TAIL_STATE_PREFIX).await?;
     let mut kept_iter_nums = kept_keys
         .iter()
-        .map(|key| state_object_keys.parse_iter_num(key))
+        .map(|key| codec_state_object_keys.parse_iteration_key(key))
         .collect::<Result<Vec<u64>, _>>()?;
     kept_iter_nums.sort_unstable();
     assert_eq!(
@@ -1232,6 +1322,158 @@ async fn run_trimming_a_tail_of_two_iterations(
     Ok(())
 }
 
+/// Prefix the reader scenarios keep their state under.
+const READ_STATE_PREFIX: &str = "read-state";
+
+/// Store the reader scenarios write their state through, recording nothing: the counters hold what
+/// the reader was billed for and nothing the fixture owed.
+async fn build_unmeasured_state_writer(
+    harness: &dyn ProviderHarness,
+) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
+    harness
+        .build_storage(&ProviderStorageRequest::new(
+            READ_STATE_PREFIX,
+            JobStateCodecKind::Json,
+            Arc::new(UnusedJobRegistry),
+            Arc::new(NoopMetrics),
+        ))
+        .await
+}
+
+/// The reader of the stored state over [`READ_STATE_PREFIX`], every request it makes recorded by
+/// `metrics`.
+fn build_reader_request(metrics: &Arc<CountingMetrics>) -> ProviderStorageRequest {
+    ProviderStorageRequest::new(
+        READ_STATE_PREFIX,
+        JobStateCodecKind::Json,
+        Arc::new(UnusedJobRegistry),
+        Arc::clone(metrics) as Arc<dyn MetricsSink>,
+    )
+}
+
+/// Run quota of listing every job: one listing request per page of keys, at the page size the
+/// reader's configuration names, and no read however many jobs and iterations the listing names.
+/// Five state objects are one page at a provider's default size, and three pages at two a page.
+///
+/// `list_page_size` and `expected_listings` are what the wrappers below differ in, and the total
+/// is asserted whole, so a request under any other pair cannot hide behind the named one.
+///
+/// Checked by breaking each number once. One: asking for a page of one object instead of the
+/// configured size makes it five. Three: the same break makes it five, and stopping after the first
+/// page leaves out the iterations the listing is asserted to name.
+async fn run_listing_every_job_of_five_state_objects(
+    harness: &dyn ProviderHarness,
+    list_page_size: Option<i32>,
+    expected_listings: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let writer = build_unmeasured_state_writer(harness).await?;
+    persist_completed_iterations(writer.as_ref(), &JobCode::new("job_a"), 1..=3).await?;
+    persist_completed_iterations(writer.as_ref(), &JobCode::new("job_b"), 1..=2).await?;
+    let metrics = Arc::new(CountingMetrics::default());
+    let mut reader_request = build_reader_request(&metrics);
+    if let Some(list_page_size) = list_page_size {
+        reader_request = reader_request.with_list_page_size(list_page_size);
+    }
+    let reader = harness.build_reader(&reader_request).await?;
+
+    let job_listings = reader.list_jobs(&CancellationToken::new()).await?;
+
+    let listed_iterations = job_listings
+        .iter()
+        .map(|job_listing| job_listing.iterations().len())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed_iterations,
+        vec![3, 2],
+        "the scenario is about five state objects of two jobs, every one of them listed"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        expected_listings,
+        "a listing page is one request"
+    );
+    assert_eq!(
+        metrics.storage_operations_total(),
+        expected_listings,
+        "and nothing else is billed: no read, no refused request, no retry"
+    );
+    Ok(())
+}
+
+/// Run quota of listing a job's iterations: one listing request, its iterations fitting a provider's
+/// default page. Nothing is read - the listing alone names each iteration, its size and when it was
+/// last written.
+///
+/// Checked by breaking it: asking for a page of one object instead of the configured size makes it
+/// three listings.
+async fn run_listing_a_jobs_three_iterations_costs_one_listing(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("listed_job");
+    let writer = build_unmeasured_state_writer(harness).await?;
+    persist_completed_iterations(writer.as_ref(), &job_code, 1..=3).await?;
+    let metrics = Arc::new(CountingMetrics::default());
+    let reader = harness.build_reader(&build_reader_request(&metrics)).await?;
+
+    let iterations = reader.list_iterations(&job_code, &CancellationToken::new()).await?;
+
+    assert_eq!(
+        iterations.len(),
+        3,
+        "the scenario is about three iterations, every one of them listed"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        1,
+        "a job's iterations are one listing"
+    );
+    assert_eq!(
+        metrics.storage_operations_total(),
+        1,
+        "and nothing else is billed: no read, no refused request, no retry"
+    );
+    Ok(())
+}
+
+/// Run quota of reading an iteration a listing named: the listing and one `GET` of the object,
+/// whatever version it stands at - two requests in all. The listing is part of the price because
+/// the read cannot be made without it: it is what names the codec the object is decoded by.
+///
+/// Checked by breaking it: listing the job again inside `read_iteration`, to make sure the iteration
+/// is still there before reading it, adds a listing and makes it three.
+async fn run_reading_a_listed_iteration_costs_one_listing_and_one_get(
+    harness: &dyn ProviderHarness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let job_code = JobCode::new("read_job");
+    let cancel_token = CancellationToken::new();
+    let writer = build_unmeasured_state_writer(harness).await?;
+    persist_completed_iterations(writer.as_ref(), &job_code, [1]).await?;
+    let metrics = Arc::new(CountingMetrics::default());
+    let reader = harness.build_reader(&build_reader_request(&metrics)).await?;
+    let iterations = reader.list_iterations(&job_code, &cancel_token).await?;
+    let newest = iterations.first().ok_or("the stored iteration must be listed")?;
+
+    let run = reader.read_iteration(&job_code, newest, &cancel_token).await?;
+
+    assert_eq!(
+        run.map(|run| run.iter_num()),
+        Some(1),
+        "the scenario is about an iteration that is stored and read whole"
+    );
+    assert_eq!(
+        metrics.storage_operations("LIST", "OK"),
+        1,
+        "the listing that names the iteration"
+    );
+    assert_eq!(metrics.storage_operations("GET", "OK"), 1, "and the one read of it");
+    assert_eq!(
+        metrics.storage_operations_total(),
+        2,
+        "and nothing else is billed: no refused request, no retry"
+    );
+    Ok(())
+}
+
 /// The quotas as the S3 backend pays them. Each wrapper names its number, and what the number
 /// holds - and the break that was used to check it - is written once on the body it runs.
 #[cfg(feature = "storage-s3")]
@@ -1246,8 +1488,11 @@ mod on_s3 {
         run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests,
         run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests,
         run_a_run_with_a_tolerant_dependent_costs_seven_requests,
+        run_listing_a_jobs_three_iterations_costs_one_listing, run_listing_every_job_of_five_state_objects,
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
     };
@@ -1257,7 +1502,7 @@ mod on_s3 {
     async fn a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing(&S3ProviderHarness::start().await?)
+        run_a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing(&S3ProviderHarness::shared().await?)
             .await
     }
 
@@ -1265,7 +1510,7 @@ mod on_s3 {
     async fn polling_a_running_iteration_costs_no_request_besides_a_conditional_read_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read(&S3ProviderHarness::start().await?)
+        run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read(&S3ProviderHarness::shared().await?)
             .await
     }
 
@@ -1273,65 +1518,73 @@ mod on_s3 {
     async fn a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store(&S3ProviderHarness::start().await?).await
+        run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_a_single_task_job_once_costs_four_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_a_single_task_job_once_costs_four_requests(&S3ProviderHarness::start().await?).await
+        run_running_a_single_task_job_once_costs_four_requests(&S3ProviderHarness::shared().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_a_single_task_job_once_with_a_start_hook_costs_four_requests_on_s3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(&S3ProviderHarness::shared().await?)
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_a_single_task_job_once_with_four_workers_costs_four_requests_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_a_single_task_job_once_with_four_workers_costs_four_requests(&S3ProviderHarness::start().await?)
+        run_running_a_single_task_job_once_with_four_workers_costs_four_requests(&S3ProviderHarness::shared().await?)
             .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_an_interval_job_once_costs_four_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_an_interval_job_once_costs_four_requests(&S3ProviderHarness::start().await?).await
+        run_running_an_interval_job_once_costs_four_requests(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_ending_in_a_terminal_failure_costs_four_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_ending_in_a_terminal_failure_costs_four_requests(&S3ProviderHarness::start().await?).await
+        run_a_run_ending_in_a_terminal_failure_costs_four_requests(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_retrying_a_refusal_after_its_pause_costs_eight_requests_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_retrying_a_refusal_after_its_pause_costs_eight_requests(&S3ProviderHarness::start().await?).await
+        run_a_run_retrying_a_refusal_after_its_pause_costs_eight_requests(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_whose_branch_is_skipped_costs_four_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_branch_is_skipped_costs_four_requests(&S3ProviderHarness::start().await?).await
+        run_a_run_whose_branch_is_skipped_costs_four_requests(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_with_a_tolerant_dependent_costs_seven_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_with_a_tolerant_dependent_costs_seven_requests(&S3ProviderHarness::start().await?).await
+        run_a_run_with_a_tolerant_dependent_costs_seven_requests(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_losing_one_race_costs_seven_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_losing_one_race_costs_seven_requests(&S3ProviderHarness::start().await?).await
+        run_a_run_losing_one_race_costs_seven_requests(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests(&S3ProviderHarness::start().await?)
+        run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests(&S3ProviderHarness::shared().await?)
             .await
     }
 
@@ -1339,7 +1592,7 @@ mod on_s3 {
     async fn a_run_whose_skipped_branch_loses_one_race_costs_seven_requests_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests(&S3ProviderHarness::start().await?).await
+        run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests(&S3ProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1347,7 +1600,7 @@ mod on_s3 {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_a_run_whose_pickup_loses_one_race_after_a_lifetime_failure_costs_nine_requests(
-            &S3ProviderHarness::start().await?,
+            &S3ProviderHarness::shared().await?,
         )
         .await
     }
@@ -1355,7 +1608,34 @@ mod on_s3 {
     #[tokio::test]
     async fn trimming_a_tail_of_two_iterations_costs_three_requests_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_trimming_a_tail_of_two_iterations(&S3ProviderHarness::start().await?, 1, 3).await
+        run_trimming_a_tail_of_two_iterations(&S3ProviderHarness::shared().await?, 1, 3).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_costs_one_listing_on_s3() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&S3ProviderHarness::shared().await?, None, 1).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_two_per_page_costs_three_listings_on_s3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&S3ProviderHarness::shared().await?, Some(2), 3).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_jobs_three_iterations_costs_one_listing_on_s3() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_jobs_three_iterations_costs_one_listing(&S3ProviderHarness::shared().await?).await
+    }
+
+    #[tokio::test]
+    async fn reading_a_listed_iteration_costs_one_listing_and_one_get_on_s3() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -1379,8 +1659,11 @@ mod on_azure {
         run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests,
         run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests,
         run_a_run_with_a_tolerant_dependent_costs_seven_requests,
+        run_listing_a_jobs_three_iterations_costs_one_listing, run_listing_every_job_of_five_state_objects,
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
     };
@@ -1391,7 +1674,7 @@ mod on_azure {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
         )
         .await
     }
@@ -1401,7 +1684,7 @@ mod on_azure {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
         )
         .await
     }
@@ -1410,66 +1693,75 @@ mod on_azure {
     async fn a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store(&AzureProviderHarness::start().await?).await
+        run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store(&AzureProviderHarness::shared().await?)
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_a_single_task_job_once_costs_four_requests_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_a_single_task_job_once_costs_four_requests(&AzureProviderHarness::start().await?).await
+        run_running_a_single_task_job_once_costs_four_requests(&AzureProviderHarness::shared().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_a_single_task_job_once_with_a_start_hook_costs_four_requests_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(&AzureProviderHarness::shared().await?)
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_a_single_task_job_once_with_four_workers_costs_four_requests_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_a_single_task_job_once_with_four_workers_costs_four_requests(&AzureProviderHarness::start().await?)
+        run_running_a_single_task_job_once_with_four_workers_costs_four_requests(&AzureProviderHarness::shared().await?)
             .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_an_interval_job_once_costs_four_requests_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_an_interval_job_once_costs_four_requests(&AzureProviderHarness::start().await?).await
+        run_running_an_interval_job_once_costs_four_requests(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_ending_in_a_terminal_failure_costs_four_requests_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_a_run_ending_in_a_terminal_failure_costs_four_requests(&AzureProviderHarness::start().await?).await
+        run_a_run_ending_in_a_terminal_failure_costs_four_requests(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_retrying_a_refusal_after_its_pause_costs_eight_requests_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_retrying_a_refusal_after_its_pause_costs_eight_requests(&AzureProviderHarness::start().await?).await
+        run_a_run_retrying_a_refusal_after_its_pause_costs_eight_requests(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_whose_branch_is_skipped_costs_four_requests_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_branch_is_skipped_costs_four_requests(&AzureProviderHarness::start().await?).await
+        run_a_run_whose_branch_is_skipped_costs_four_requests(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_with_a_tolerant_dependent_costs_seven_requests_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_with_a_tolerant_dependent_costs_seven_requests(&AzureProviderHarness::start().await?).await
+        run_a_run_with_a_tolerant_dependent_costs_seven_requests(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_losing_one_race_costs_seven_requests_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_losing_one_race_costs_seven_requests(&AzureProviderHarness::start().await?).await
+        run_a_run_losing_one_race_costs_seven_requests(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests(&AzureProviderHarness::start().await?)
+        run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests(&AzureProviderHarness::shared().await?)
             .await
     }
 
@@ -1477,7 +1769,7 @@ mod on_azure {
     async fn a_run_whose_skipped_branch_loses_one_race_costs_seven_requests_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests(&AzureProviderHarness::start().await?).await
+        run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests(&AzureProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1485,7 +1777,7 @@ mod on_azure {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_a_run_whose_pickup_loses_one_race_after_a_lifetime_failure_costs_nine_requests(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
         )
         .await
     }
@@ -1494,7 +1786,34 @@ mod on_azure {
     async fn trimming_a_tail_of_two_iterations_costs_four_requests_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_trimming_a_tail_of_two_iterations(&AzureProviderHarness::start().await?, 2, 4).await
+        run_trimming_a_tail_of_two_iterations(&AzureProviderHarness::shared().await?, 2, 4).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_costs_one_listing_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&AzureProviderHarness::shared().await?, None, 1).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_two_per_page_costs_three_listings_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&AzureProviderHarness::shared().await?, Some(2), 3).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_jobs_three_iterations_costs_one_listing_on_azure() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_jobs_three_iterations_costs_one_listing(&AzureProviderHarness::shared().await?).await
+    }
+
+    #[tokio::test]
+    async fn reading_a_listed_iteration_costs_one_listing_and_one_get_on_azure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -1506,6 +1825,11 @@ mod on_azure {
 /// Trimming a tail is the exception and the reason this name carries the Azure number rather than
 /// the S3 one: the JSON API has a batch endpoint, and reaching it means a `multipart/mixed` body of
 /// sub-requests that `gcs_client` does not build, so a sweep costs a request per iteration.
+///
+/// Listing every job two objects a page has no number here: `storage-testbench` answers a listing
+/// with every match and no page token, whatever `maxResults` asks for, so the pages that number
+/// counts never happen against it. This backend's paging is stated by its own scripted case,
+/// `a_listing_answered_in_two_pages_is_asked_for_whole`.
 #[cfg(feature = "storage-gcs")]
 mod on_gcs {
     use super::{
@@ -1518,8 +1842,11 @@ mod on_gcs {
         run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests,
         run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests,
         run_a_run_with_a_tolerant_dependent_costs_seven_requests,
+        run_listing_a_jobs_three_iterations_costs_one_listing, run_listing_every_job_of_five_state_objects,
         run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read,
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get,
         run_running_a_single_task_job_once_costs_four_requests,
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests,
         run_running_a_single_task_job_once_with_four_workers_costs_four_requests,
         run_running_an_interval_job_once_costs_four_requests, run_trimming_a_tail_of_two_iterations,
     };
@@ -1529,81 +1856,93 @@ mod on_gcs {
     async fn a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing(&GcsProviderHarness::start().await?)
-            .await
+        run_a_conditional_read_of_an_unmoved_iteration_costs_one_get_and_no_listing(
+            &GcsProviderHarness::shared().await?,
+        )
+        .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn polling_a_running_iteration_costs_no_request_besides_a_conditional_read_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read(&GcsProviderHarness::start().await?)
-            .await
+        run_polling_a_running_iteration_costs_no_request_besides_a_conditional_read(
+            &GcsProviderHarness::shared().await?,
+        )
+        .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store(&GcsProviderHarness::start().await?).await
+        run_a_job_waiting_for_its_next_iteration_costs_nothing_on_the_store(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_a_single_task_job_once_costs_four_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_a_single_task_job_once_costs_four_requests(&GcsProviderHarness::start().await?).await
+        run_running_a_single_task_job_once_costs_four_requests(&GcsProviderHarness::shared().await?).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_a_single_task_job_once_with_a_start_hook_costs_four_requests_on_gcs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_running_a_single_task_job_once_with_a_start_hook_costs_four_requests(&GcsProviderHarness::shared().await?)
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_a_single_task_job_once_with_four_workers_costs_four_requests_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_a_single_task_job_once_with_four_workers_costs_four_requests(&GcsProviderHarness::start().await?)
+        run_running_a_single_task_job_once_with_four_workers_costs_four_requests(&GcsProviderHarness::shared().await?)
             .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_an_interval_job_once_costs_four_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_running_an_interval_job_once_costs_four_requests(&GcsProviderHarness::start().await?).await
+        run_running_an_interval_job_once_costs_four_requests(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_ending_in_a_terminal_failure_costs_four_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_ending_in_a_terminal_failure_costs_four_requests(&GcsProviderHarness::start().await?).await
+        run_a_run_ending_in_a_terminal_failure_costs_four_requests(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_retrying_a_refusal_after_its_pause_costs_eight_requests_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_retrying_a_refusal_after_its_pause_costs_eight_requests(&GcsProviderHarness::start().await?).await
+        run_a_run_retrying_a_refusal_after_its_pause_costs_eight_requests(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_whose_branch_is_skipped_costs_four_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_branch_is_skipped_costs_four_requests(&GcsProviderHarness::start().await?).await
+        run_a_run_whose_branch_is_skipped_costs_four_requests(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_with_a_tolerant_dependent_costs_seven_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_with_a_tolerant_dependent_costs_seven_requests(&GcsProviderHarness::start().await?).await
+        run_a_run_with_a_tolerant_dependent_costs_seven_requests(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_losing_one_race_costs_seven_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_losing_one_race_costs_seven_requests(&GcsProviderHarness::start().await?).await
+        run_a_run_losing_one_race_costs_seven_requests(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests(&GcsProviderHarness::start().await?)
+        run_a_run_whose_result_lands_in_a_settled_iteration_costs_seven_requests(&GcsProviderHarness::shared().await?)
             .await
     }
 
@@ -1611,7 +1950,7 @@ mod on_gcs {
     async fn a_run_whose_skipped_branch_loses_one_race_costs_seven_requests_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests(&GcsProviderHarness::start().await?).await
+        run_a_run_whose_skipped_branch_loses_one_race_costs_seven_requests(&GcsProviderHarness::shared().await?).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1619,7 +1958,7 @@ mod on_gcs {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_a_run_whose_pickup_loses_one_race_after_a_lifetime_failure_costs_nine_requests(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
         )
         .await
     }
@@ -1627,6 +1966,26 @@ mod on_gcs {
     #[tokio::test]
     async fn trimming_a_tail_of_two_iterations_costs_four_requests_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_trimming_a_tail_of_two_iterations(&GcsProviderHarness::start().await?, 2, 4).await
+        run_trimming_a_tail_of_two_iterations(&GcsProviderHarness::shared().await?, 2, 4).await
+    }
+
+    #[tokio::test]
+    async fn listing_every_job_of_five_state_objects_costs_one_listing_on_gcs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_listing_every_job_of_five_state_objects(&GcsProviderHarness::shared().await?, None, 1).await
+    }
+
+    #[tokio::test]
+    async fn listing_a_jobs_three_iterations_costs_one_listing_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
+        crate::tests::common::init_tracing();
+        run_listing_a_jobs_three_iterations_costs_one_listing(&GcsProviderHarness::shared().await?).await
+    }
+
+    #[tokio::test]
+    async fn reading_a_listed_iteration_costs_one_listing_and_one_get_on_gcs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        crate::tests::common::init_tracing();
+        run_reading_a_listed_iteration_costs_one_listing_and_one_get(&GcsProviderHarness::shared().await?).await
     }
 }

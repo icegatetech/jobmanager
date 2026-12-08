@@ -310,8 +310,8 @@ fn recording_executor(moments: &Arc<ExecutionMoments>) -> Arc<dyn TaskExecutor> 
     task_fn(move |ctx| {
         let moments = Arc::clone(&moments);
         async move {
-            moments.record_start(ctx.code());
-            moments.record_finish(ctx.code());
+            moments.record_start(ctx.task().code());
+            moments.record_finish(ctx.task().code());
             Ok(TaskOutcome::empty())
         }
     })
@@ -332,7 +332,7 @@ async fn both_tasks_of_a_fan_out_start_without_waiting_for_the_poll_interval() -
     let executor = task_fn(move |ctx| {
         let moments = Arc::clone(&executor_moments);
         async move {
-            moments.record_start(ctx.code());
+            moments.record_start(ctx.task().code());
             wait_until(|| moments.starts().len() >= 2, "both tasks have started")
                 .await
                 .map_err(|e| e.to_string())?;
@@ -421,7 +421,7 @@ async fn a_task_released_by_its_deadline_is_taken_over_without_waiting_for_the_p
     let executor = task_fn(move |ctx| {
         let moments = Arc::clone(&executor_moments);
         async move {
-            moments.record_start(ctx.code());
+            moments.record_start(ctx.task().code());
             if moments.starts().len() == 1 {
                 ctx.cancel_token().cancelled().await;
                 return Ok(TaskOutcome::Cancelled);
@@ -465,9 +465,9 @@ async fn a_failed_task_is_retried_no_sooner_than_its_retry_pause() -> Result<(),
     let executor = task_fn(move |ctx| {
         let moments = Arc::clone(&executor_moments);
         async move {
-            moments.record_start(ctx.code());
+            moments.record_start(ctx.task().code());
             if moments.starts().len() == 1 {
-                moments.record_finish(ctx.code());
+                moments.record_finish(ctx.task().code());
                 return Err("refused once".into());
             }
             Ok(TaskOutcome::empty())
@@ -530,7 +530,7 @@ async fn a_failed_task_beside_a_pickable_one_is_retried_no_sooner_than_its_retry
             let executor = task_fn(move |ctx| {
                 let moments = Arc::clone(&executor_moments);
                 async move {
-                    if ctx.code().as_str() != "task_0" {
+                    if ctx.task().code().as_str() != "task_0" {
                         return Ok(TaskOutcome::empty());
                     }
                     let started_at = Instant::now();

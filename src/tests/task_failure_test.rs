@@ -104,7 +104,7 @@ mod on_s3 {
     #[tokio::test]
     async fn a_refused_task_is_retried_and_completes_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_task_failure_and_retry(&S3ProviderHarness::start().await?).await
+        run_task_failure_and_retry(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -116,7 +116,7 @@ mod on_azure {
     #[tokio::test]
     async fn a_refused_task_is_retried_and_completes_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_task_failure_and_retry(&AzureProviderHarness::start().await?).await
+        run_task_failure_and_retry(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -128,6 +128,6 @@ mod on_gcs {
     #[tokio::test]
     async fn a_refused_task_is_retried_and_completes_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_task_failure_and_retry(&GcsProviderHarness::start().await?).await
+        run_task_failure_and_retry(&GcsProviderHarness::shared().await?).await
     }
 }

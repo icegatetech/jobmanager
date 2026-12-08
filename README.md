@@ -130,14 +130,40 @@ including the registry they read job settings from.
 Job state serializes as either JSON (readable, debuggable) or CBOR (compact) — pick with
 `JobStateCodecKind`.
 
+## Reading job state
+
+`JobStateReader` lists and reads the state a pool stores, for a tool that explains a job without
+running one — an operator console, a diagnostic script. Build it from the configuration the pool
+uses, with `JobStateReader::s3`, `::azure` or `::gcs`; it reads the state under that
+configuration's prefix:
+
+- `list_jobs` — every job that has state, each with the iterations the store holds, newest first,
+  and what the listing says of each object: when it was last written, and its size.
+- `list_iterations` — the same for one job.
+- `read_iteration` — one iteration, as a `JobRun` holding a `TaskRun` per task.
+  `JobRun::condition(task_id, now)` says what a task's state means at a moment you name, by the rules
+  the workers act on: running, deadline expired, retry pending, past its lifetime, and so on.
+
+Its guarantees - what it never does, what a call costs, how a refused request is repeated - are on
+`JobStateReader`'s own documentation.
+
+## Baggage
+
+A task carries a baggage: text key-value entries the crate stores with the task and never reads.
+`TaskDefinition::with_baggage`, a start hook set with `JobsManagerBuilder::task_hook`, and
+`TaskContext::extend_task_baggage` write it; `TaskRun::baggage` reads it back. When each is saved
+and how the entries combine is on their own documentation.
+
+The [`task_baggage`](examples/task_baggage.rs) example writes all three and reads them back.
+
 ## Features
 
-| Feature         | Default | What it brings                                                                                         |
-|-----------------|---------|--------------------------------------------------------------------------------------------------------|
-| `storage-s3`    | yes     | `.s3(config)` and the `aws-sdk-s3` / `aws-config` dependencies                                         |
-| `storage-azure` | no      | `.azure(config)` and the `azure_storage_blob` / `azure_core` dependencies                              |
-| `storage-gcs`   | no      | `.gcs(config)` and the `google-cloud-auth` / `reqwest` / `http` dependencies                           |
-| `metrics-otel`  | no      | `OtelMetrics`, the `MetricsSink` implementation over OpenTelemetry, and the `opentelemetry` dependency |
+| Feature         | Default | What it brings                                                                                                                                                                       |
+|-----------------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `storage-s3`    | yes     | `.s3(config)`, `JobStateReader::s3` and the `aws-sdk-s3` / `aws-config` dependencies                                                                                                 |
+| `storage-azure` | no      | `.azure(config)`, `JobStateReader::azure` and the `azure_storage_blob` / `azure_core` dependencies                                                                                   |
+| `storage-gcs`   | no      | `.gcs(config)`, `JobStateReader::gcs` and the `google-cloud-auth` / `reqwest` / `http` dependencies                                                                                  |
+| `metrics-otel`  | no      | `OtelMetrics`, the `MetricsSink` implementation over OpenTelemetry, and the `opentelemetry` dependency                                                                               |
 
 At least one storage backend feature must be selected — `storage-s3`, `storage-azure` or
 `storage-gcs` — and a selection with none fails to compile with a message saying so. `.in_memory()`
@@ -155,12 +181,15 @@ are written to a `MetricsSink`. Nothing is recorded until one is registered with
 `.metrics(...)`. `OtelMetrics` implements it on top of OpenTelemetry and takes a `Meter` you own, so
 the `metrics-otel` feature is only useful to a consumer that already depends on `opentelemetry`.
 
-Without that feature the `opentelemetry` dependency is absent from your tree while every measurement
-still reaches a sink of your own.
+Without that feature the `opentelemetry` dependency is absent from your tree while every
+measurement still reaches a sink of your own.
+
+To link a task to the trace its execution runs in, return the trace id from a start hook set with
+`.task_hook(...)`, and read it back with `TaskRun::baggage`.
 
 ## Status
 
-Version 0.1.0. The crate is extracted from a production system and is used there, but the public
+Version 0.2.0. The crate is extracted from a production system and is used there, but the public
 API is not yet stable and it is not published to crates.io. Depend on it by git revision:
 
 ```toml

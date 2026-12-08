@@ -34,6 +34,11 @@ impl ProviderError for azure_core::Error {
                 if status == 412 && !is_refused_condition(error_code.as_deref()) {
                     return StorageError::Backend(format!("Azure storage error: {err}"));
                 }
+                // A `404` names the container or the blob alike; only the code tells a removed
+                // container from a state object cleanup deleted.
+                if status == 404 && error_code.as_deref() == Some(StorageErrorCode::ContainerNotFound.as_ref()) {
+                    return StorageError::ContainerNotFound(format!("Azure storage error: {err}"));
+                }
 
                 match classify_http_status(status, format!("Azure storage error: {err}")) {
                     HttpOutcome::Failed(error) => error,
@@ -247,5 +252,19 @@ mod tests {
     #[test]
     fn a_delete_reporting_an_absent_container_is_not_a_missing_blob() {
         assert!(!build_http_error(404, Some("ContainerNotFound")).is_object_gone());
+    }
+
+    /// A `404` the service attributes to the container is the store gone, and one it attributes to
+    /// the blob, or to nothing, is the object gone.
+    #[test]
+    fn a_missing_container_is_told_from_a_missing_blob() {
+        assert!(matches!(
+            build_http_error(404, Some("ContainerNotFound")).into_storage_error(),
+            StorageError::ContainerNotFound(_)
+        ));
+        for error_code in [Some("BlobNotFound"), None] {
+            let error = build_http_error(404, error_code).into_storage_error();
+            assert!(matches!(error, StorageError::NotFound(_)), "{error_code:?}: {error:?}");
+        }
     }
 }

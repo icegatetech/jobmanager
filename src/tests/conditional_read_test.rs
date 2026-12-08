@@ -190,37 +190,37 @@ mod on_s3 {
     async fn an_unmoved_iteration_reads_as_unchanged_from_the_store_json_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_unmoved_iteration_read(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_unmoved_iteration_read(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_moved_iteration_reads_as_changed_from_the_store_json_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_moved_iteration_read(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_moved_iteration_read(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_moved_iteration_reads_as_changed_from_the_store_cbor_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_moved_iteration_read(&S3ProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_moved_iteration_read(&S3ProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 
     #[tokio::test]
     async fn an_unwritten_iteration_reads_as_not_found_json_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_unwritten_iteration_read(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_unwritten_iteration_read(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_second_creation_of_an_iteration_is_refused_json_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_second_creation_of_an_iteration(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_second_creation_of_an_iteration(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_save_of_a_stale_version_is_refused_json_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_save_of_a_stale_version(&S3ProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_save_of_a_stale_version(&S3ProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 }
 
@@ -236,39 +236,39 @@ mod on_azure {
     async fn an_unmoved_iteration_reads_as_unchanged_from_the_store_json_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_unmoved_iteration_read(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_unmoved_iteration_read(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_moved_iteration_reads_as_changed_from_the_store_json_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_moved_iteration_read(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_moved_iteration_read(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_moved_iteration_reads_as_changed_from_the_store_cbor_on_azure() -> Result<(), Box<dyn std::error::Error>>
     {
         crate::tests::common::init_tracing();
-        run_moved_iteration_read(&AzureProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_moved_iteration_read(&AzureProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 
     #[tokio::test]
     async fn an_unwritten_iteration_reads_as_not_found_json_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_unwritten_iteration_read(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_unwritten_iteration_read(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_second_creation_of_an_iteration_is_refused_json_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_second_creation_of_an_iteration(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_second_creation_of_an_iteration(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_save_of_a_stale_version_is_refused_json_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_save_of_a_stale_version(&AzureProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_save_of_a_stale_version(&AzureProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 }
 
@@ -284,36 +284,36 @@ mod on_gcs {
     async fn an_unmoved_iteration_reads_as_unchanged_from_the_store_json_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_unmoved_iteration_read(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_unmoved_iteration_read(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_moved_iteration_reads_as_changed_from_the_store_json_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_moved_iteration_read(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_moved_iteration_read(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_moved_iteration_reads_as_changed_from_the_store_cbor_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_moved_iteration_read(&GcsProviderHarness::start().await?, JobStateCodecKind::Cbor).await
+        run_moved_iteration_read(&GcsProviderHarness::shared().await?, JobStateCodecKind::Cbor).await
     }
 
     #[tokio::test]
     async fn an_unwritten_iteration_reads_as_not_found_json_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_unwritten_iteration_read(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_unwritten_iteration_read(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_second_creation_of_an_iteration_is_refused_json_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_second_creation_of_an_iteration(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_second_creation_of_an_iteration(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 
     #[tokio::test]
     async fn a_save_of_a_stale_version_is_refused_json_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_save_of_a_stale_version(&GcsProviderHarness::start().await?, JobStateCodecKind::Json).await
+        run_save_of_a_stale_version(&GcsProviderHarness::shared().await?, JobStateCodecKind::Json).await
     }
 }

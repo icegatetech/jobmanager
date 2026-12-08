@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::baggage::{Baggage, BaggageError};
 use crate::core::error::JobError;
 use crate::core::job::{JobDefinitionId, TaskLimits};
 
@@ -72,7 +73,7 @@ impl From<&str> for TaskCode {
 /// Task lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum TaskStatus {
+pub enum TaskStatus {
     // TODO(med): add status transitions
     /// Task is waiting to be picked up by a worker.
     Todo,
@@ -169,7 +170,7 @@ impl std::fmt::Display for TaskResolution {
 /// it neither spoils the verdict nor answers for a failure, because nobody looked at that failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SkipCause {
+pub enum SkipCause {
     /// The executor decided the branch has no meaning.
     ExecutorDecision,
     /// A dependency became unreachable through a failure - its own, or one further up the graph.
@@ -285,6 +286,7 @@ pub struct TaskDefinition {
     depends_on: Vec<TaskRef>,
     max_attempts: u32,
     tolerance: DependencyTolerance,
+    baggage: Baggage,
 }
 
 impl TaskDefinition {
@@ -312,6 +314,7 @@ impl TaskDefinition {
             depends_on: Vec::new(),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             tolerance: DependencyTolerance::default(),
+            baggage: Baggage::new(),
         }
     }
 
@@ -321,6 +324,21 @@ impl TaskDefinition {
     pub fn with_input(mut self, input: Vec<u8>) -> Self {
         self.input = input;
         self
+    }
+
+    /// Attaches the baggage every task created from this definition starts with, replacing
+    /// whatever was attached before.
+    ///
+    /// The crate stores it with the task and never reads it; see [`Baggage`].
+    #[must_use]
+    pub fn with_baggage(mut self, baggage: Baggage) -> Self {
+        self.baggage = baggage;
+        self
+    }
+
+    /// The baggage the definition carries.
+    pub const fn baggage(&self) -> &Baggage {
+        &self.baggage
     }
 
     /// Code under which this task's executor is looked up in the job definition.
@@ -620,6 +638,11 @@ pub(crate) struct Task {
     retry: TaskRetry,
     tolerance: DependencyTolerance,
     depends_on: Vec<Uuid>,
+    /// Baggage the task's definition carried, which stays as created.
+    definition_baggage: Baggage,
+    /// Baggage of the latest execution, beginning with what its start recorded; dropped by the next
+    /// start.
+    execution_baggage: Baggage,
 }
 
 /// What a task that already has a history is rebuilt from.
@@ -646,6 +669,8 @@ pub(crate) struct RestoredTask {
     pub(crate) retry: TaskRetry,
     pub(crate) tolerance: DependencyTolerance,
     pub(crate) depends_on: Vec<Uuid>,
+    pub(crate) definition_baggage: Baggage,
+    pub(crate) execution_baggage: Baggage,
 }
 
 impl Task {
@@ -692,6 +717,8 @@ impl Task {
             retry: TaskRetry::default(),
             tolerance: task_def.tolerance(),
             depends_on,
+            definition_baggage: task_def.baggage().clone(),
+            execution_baggage: Baggage::new(),
         }
     }
 
@@ -721,6 +748,8 @@ impl Task {
             retry: fields.retry,
             tolerance: fields.tolerance,
             depends_on: fields.depends_on,
+            definition_baggage: fields.definition_baggage,
+            execution_baggage: fields.execution_baggage,
         }
     }
 
@@ -816,6 +845,14 @@ impl Task {
         &self.depends_on
     }
 
+    pub(crate) const fn definition_baggage(&self) -> &Baggage {
+        &self.definition_baggage
+    }
+
+    pub(crate) const fn execution_baggage(&self) -> &Baggage {
+        &self.execution_baggage
+    }
+
     // State checks. The two deadline predicates take the moment to judge by, so the verdict built
     // from them is one moment's worth and a test can place the boundary exactly; the callers below
     // read the clock once and pass it on.
@@ -872,10 +909,18 @@ impl Task {
     /// one reading of the clock: a lifetime running out between two readings would leave a task
     /// unreachable for one of them and still coming for the other.
     pub(crate) fn is_terminally_failed_at(&self, now: DateTime<Utc>) -> bool {
-        self.is_failed()
-            && (matches!(self.retry, TaskRetry::Never)
-                || self.attempt >= self.max_attempts
-                || self.is_lifetime_expired_at(now))
+        self.is_failed() && (self.is_refusal_final() || self.is_lifetime_expired_at(now))
+    }
+
+    /// Starts the attempt budget still allows; zero once it is spent.
+    pub(crate) const fn attempts_left(&self) -> u32 {
+        self.max_attempts.saturating_sub(self.attempt)
+    }
+
+    /// Whether the last refusal ends the task whatever the moment: the executor declared it final,
+    /// or no attempt of the budget is left. Meaningful for a failed task only.
+    pub(crate) const fn is_refusal_final(&self) -> bool {
+        matches!(self.retry, TaskRetry::Never) || self.attempts_left() == 0
     }
 
     /// What a worker may do with this task right now.
@@ -954,6 +999,27 @@ impl Task {
         DependencyVerdict::Blocked
     }
 
+    /// The dependency that makes this task unreachable, if any, and the cause it hands down, each
+    /// dependency found by `find_task`. A failure outranks a decision, so the scan reads every
+    /// dependency rather than stopping at the first hit. The cascade reads it, and so does
+    /// [`JobStateReader`](crate::storage::reader::JobStateReader) for a task the cascade has not
+    /// reached yet.
+    pub(crate) fn find_unreachable_dependency<'a>(
+        &self,
+        find_task: impl Fn(&Uuid) -> Option<&'a Self>,
+        now: DateTime<Utc>,
+    ) -> Option<(Uuid, SkipCause)> {
+        self.depends_on
+            .iter()
+            .filter_map(
+                |dependency_id| match self.judge_dependency(find_task(dependency_id)?, now) {
+                    DependencyVerdict::Skipped(cause) => Some((*dependency_id, cause)),
+                    DependencyVerdict::Unblocked | DependencyVerdict::Blocked => None,
+                },
+            )
+            .max_by_key(|(_, cause)| cause.carries_failure())
+    }
+
     pub(crate) const fn unblock(&mut self) {
         if matches!(self.status, TaskStatus::Blocked) {
             self.status = TaskStatus::Todo;
@@ -1027,8 +1093,26 @@ impl Task {
         if !is_takeover {
             self.attempt += 1;
         }
+        // Baggage describes the execution that recorded it; this start begins another, which may
+        // record none, so what the execution before recorded must not pass for this one's.
+        self.execution_baggage = Baggage::new();
 
         Ok(())
+    }
+
+    /// Records `start_baggage` as what the execution the latest start began holds so far.
+    pub(crate) fn record_start_baggage(&mut self, start_baggage: Baggage) {
+        self.execution_baggage = start_baggage;
+    }
+
+    /// Sets every entry of `baggage` in the baggage of the execution the latest start began; see
+    /// [`Baggage::extend`].
+    ///
+    /// # Errors
+    ///
+    /// The [`BaggageError`] of [`Baggage::extend`]; the baggage is then left as it was.
+    pub(crate) fn extend_execution_baggage(&mut self, baggage: Baggage) -> Result<(), BaggageError> {
+        self.execution_baggage.extend(baggage)
     }
 
     /// Stores `output` as the task's result.
@@ -1581,6 +1665,8 @@ mod tests {
             retry: TaskRetry::WhileBudgetLasts,
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
+            definition_baggage: Baggage::new(),
+            execution_baggage: Baggage::new(),
         }
     }
 
@@ -1634,6 +1720,30 @@ mod tests {
 
         assert_eq!(task.attempt(), 2);
         assert_eq!(task.lifetime_deadline_at(), lifetime_deadline);
+    }
+
+    /// Baggage describes one execution, so a start drops the baggage of the execution before it: a
+    /// takeover that records none of its own must not pass on what the execution it took over
+    /// recorded.
+    #[test]
+    fn a_start_drops_the_baggage_of_the_execution_before_it() {
+        let now = Utc::now();
+        let mut execution_baggage = Baggage::new();
+        execution_baggage.insert("attempt", "1").unwrap();
+        let mut task = Task::restore(RestoredTask {
+            status: TaskStatus::Started,
+            processing_by_worker: Some(Uuid::from_u128(1)),
+            started_at: Some(now - Duration::seconds(10)),
+            deadline_at: Some(now - Duration::seconds(1)),
+            lifetime_deadline_at: Some(now + Duration::seconds(20)),
+            attempt: 1,
+            execution_baggage,
+            ..restored_task_fields()
+        });
+
+        task.start(Uuid::from_u128(4)).unwrap();
+
+        assert!(task.execution_baggage().is_empty());
     }
 
     /// The parent lives no longer than the execution that created the task, so restoring one takes

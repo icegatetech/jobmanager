@@ -127,7 +127,7 @@ fn plan_blob_task(blobs: &BlobStore, ctx: &TaskContext) -> TaskResult {
 
 /// Resolves the key it was handed and works on what it finds.
 fn process_blob(blobs: &BlobStore, ctx: &TaskContext) -> TaskResult {
-    let blob_key = String::from_utf8_lossy(ctx.input()).to_string();
+    let blob_key = String::from_utf8_lossy(ctx.task().get_input()).to_string();
     let blob_bytes = blobs
         .get_blob_size(&blob_key)
         .ok_or_else(|| format!("blob '{blob_key}' is missing from the store"))?;

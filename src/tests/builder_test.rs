@@ -82,7 +82,7 @@ async fn an_initial_task_receives_the_declared_input() -> Result<(), Box<dyn std
                 TaskDefinition::new("with_input", Duration::from_secs(5)).with_input(b"declared".to_vec()),
                 task_fn(move |ctx| {
                     let seen = Arc::clone(&seen_in_executor);
-                    let input = ctx.input().to_vec();
+                    let input = ctx.task().get_input().to_vec();
                     async move {
                         *seen.lock() = input;
                         Ok(TaskOutcome::empty())
@@ -190,7 +190,7 @@ async fn a_lowered_output_cap_refuses_an_oversized_completion() -> Result<(), Bo
                 task_fn(move |ctx| {
                     let rejection = Arc::clone(&rejection_in_executor);
                     async move {
-                        let task_id = *ctx.id();
+                        let task_id = *ctx.task().id();
                         *rejection.lock() = ctx.job().complete_task(&task_id, vec![0; 5]).err().map(|e| e.to_string());
                         Ok(TaskOutcome::Completed(vec![0; 4]))
                     }
@@ -237,7 +237,7 @@ async fn a_raised_input_cap_accepts_a_payload_above_the_default() -> Result<(), 
                 TaskDefinition::new("t", Duration::from_secs(10)).with_input(vec![0; payload_bytes]),
                 task_fn(move |ctx| {
                     let seen = Arc::clone(&seen_in_executor);
-                    let input_bytes = ctx.input().len();
+                    let input_bytes = ctx.task().get_input().len();
                     async move {
                         *seen.lock() = input_bytes;
                         Ok(TaskOutcome::empty())
@@ -426,7 +426,11 @@ mod on_s3 {
     #[tokio::test]
     async fn a_pool_built_without_the_cache_holds_no_cached_state_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_pool_built_without_the_cache(&S3ProviderHarness::start().await?, Arc::new(CountingMetrics::default())).await
+        run_pool_built_without_the_cache(
+            &S3ProviderHarness::shared().await?,
+            Arc::new(CountingMetrics::default()),
+        )
+        .await
     }
 }
 
@@ -442,7 +446,7 @@ mod on_azure {
     async fn a_pool_built_without_the_cache_holds_no_cached_state_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_pool_built_without_the_cache(
-            &AzureProviderHarness::start().await?,
+            &AzureProviderHarness::shared().await?,
             Arc::new(CountingMetrics::default()),
         )
         .await
@@ -461,7 +465,7 @@ mod on_gcs {
     async fn a_pool_built_without_the_cache_holds_no_cached_state_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
         run_pool_built_without_the_cache(
-            &GcsProviderHarness::start().await?,
+            &GcsProviderHarness::shared().await?,
             Arc::new(CountingMetrics::default()),
         )
         .await

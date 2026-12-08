@@ -77,7 +77,7 @@ async fn plan_work(ctx: TaskContext) -> TaskResult {
 
 /// Does one unit of work, tagged with the node that picked it up.
 async fn run_work(node: &str, ctx: &TaskContext) -> TaskResult {
-    let task_index = String::from_utf8_lossy(ctx.input()).to_string();
+    let task_index = String::from_utf8_lossy(ctx.task().get_input()).to_string();
     tokio::time::sleep(Duration::from_millis(150)).await;
     tracing::info!(%node, %task_index, "executed work task");
     Ok(().into())

@@ -102,6 +102,17 @@ impl CountingMetrics {
         storage_operations.values().sum::<u64>() - excluded
     }
 
+    /// How many times `operation` was recorded, under whatever status - which is what "never sent
+    /// one" is asserted on, a refused request being billed as surely as an accepted one.
+    pub fn storage_operations_of(&self, operation: &str) -> u64 {
+        self.storage_operations
+            .lock()
+            .iter()
+            .filter(|((recorded_operation, _), _)| recorded_operation == operation)
+            .map(|(_, count)| count)
+            .sum()
+    }
+
     /// How many times `operation` was recorded under `status` - the pair the storage metric is
     /// labelled with.
     pub fn storage_operations(&self, operation: &str, status: &str) -> u64 {

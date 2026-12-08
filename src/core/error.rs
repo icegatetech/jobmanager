@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use crate::core::baggage::BaggageError;
 use crate::core::job::{JobCode, JobStatus};
 use crate::infra::retrier::RetryError;
 use crate::storage::StorageError;
@@ -19,6 +20,10 @@ pub enum Error {
     /// Serialization or deserialization failed.
     #[error(transparent)]
     Serialization(#[from] serde_json::Error),
+
+    /// A baggage entry passes a limit.
+    #[error(transparent)]
+    Baggage(#[from] BaggageError),
 
     /// Operation was canceled.
     #[error("operation cancelled")]
@@ -42,7 +47,9 @@ impl Error {
     /// than on variants, matching `StorageError::is_retryable`.
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Serialization(_) | Self::Cancelled | Self::TaskExecution(_) | Self::Other(_) => false,
+            Self::Serialization(_) | Self::Baggage(_) | Self::Cancelled | Self::TaskExecution(_) | Self::Other(_) => {
+                false
+            }
         }
     }
 }
@@ -87,8 +94,27 @@ pub(crate) enum JobError {
     #[error("job '{job_code}' iteration is already settled")]
     IterationAlreadySettled { job_code: JobCode },
 
+    #[error(transparent)]
+    Baggage(#[from] BaggageError),
+
     #[error("{0}")]
     Other(String),
+}
+
+/// How a refusal of the domain reaches the executor whose call on its job handle it answers: an
+/// entry past a baggage limit keeps the limit it passes, and every other refusal is its message.
+impl From<JobError> for Error {
+    fn from(err: JobError) -> Self {
+        match err {
+            JobError::Baggage(baggage_error) => Self::Baggage(baggage_error),
+            JobError::TaskNotFound
+            | JobError::TaskWorkerMismatch
+            | JobError::InvalidStatusTransition { .. }
+            | JobError::IterationDeadlock { .. }
+            | JobError::IterationAlreadySettled { .. }
+            | JobError::Other(_) => Self::Other(err.to_string()),
+        }
+    }
 }
 
 impl From<JobError> for InternalError {
@@ -111,6 +137,7 @@ impl From<Error> for InternalError {
         match err {
             Error::Cancelled => Self::Cancelled,
             Error::Serialization(e) => Self::Other(e.to_string()),
+            Error::Baggage(e) => Self::Other(e.to_string()),
             Error::TaskExecution(e) => Self::Other(e.to_string()),
             Error::Other(msg) => Self::Other(msg),
         }
@@ -165,6 +192,20 @@ mod tests {
         assert!(!Error::Cancelled.is_retryable());
         assert!(!Error::Other("x".into()).is_retryable());
         assert!(!Error::TaskExecution(Box::new(ForeignError)).is_retryable());
+        assert!(!Error::Baggage(BaggageError::TooLarge { bytes: 2049 }).is_retryable());
+    }
+
+    /// An executor told its entries pass a limit learns which limit, not only a message.
+    ///
+    /// Checked by breaking it: converting `JobError::Baggage` into `Error::Other`.
+    #[test]
+    fn a_baggage_refusal_of_the_domain_keeps_its_limit_in_the_public_error() {
+        let error = Error::from(JobError::Baggage(BaggageError::TooLarge { bytes: 2049 }));
+
+        assert!(
+            matches!(error, Error::Baggage(BaggageError::TooLarge { bytes: 2049 })),
+            "got: {error:?}"
+        );
     }
 
     /// The boxed cause must survive the conversion into the internal error, not be flattened to a

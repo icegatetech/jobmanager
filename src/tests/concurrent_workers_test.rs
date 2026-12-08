@@ -37,7 +37,7 @@ async fn run_concurrent_workers_test(
     // Init task executor
     let primary_executor = task_fn(move |ctx| {
         let executed = Arc::clone(&executed_primary_tasks_counter);
-        let task_id = *ctx.id();
+        let task_id = *ctx.task().id();
 
         async move {
             // Create multiple work tasks
@@ -57,7 +57,7 @@ async fn run_concurrent_workers_test(
     // Work task executor
     let secondary_executor = task_fn(move |ctx| {
         let executed = Arc::clone(&executed_sec_tasks_counter);
-        let task_id = *ctx.id();
+        let task_id = *ctx.task().id();
 
         async move {
             // Simulate some work
@@ -161,13 +161,13 @@ mod on_s3 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn concurrent_workers_share_a_job_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_test(&S3ProviderHarness::start().await?, false).await
+        run_concurrent_workers_test(&S3ProviderHarness::shared().await?, false).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn concurrent_workers_share_a_job_behind_the_cache_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_test(&S3ProviderHarness::start().await?, true).await
+        run_concurrent_workers_test(&S3ProviderHarness::shared().await?, true).await
     }
 }
 
@@ -179,13 +179,13 @@ mod on_azure {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn concurrent_workers_share_a_job_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_test(&AzureProviderHarness::start().await?, false).await
+        run_concurrent_workers_test(&AzureProviderHarness::shared().await?, false).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn concurrent_workers_share_a_job_behind_the_cache_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_test(&AzureProviderHarness::start().await?, true).await
+        run_concurrent_workers_test(&AzureProviderHarness::shared().await?, true).await
     }
 }
 
@@ -197,12 +197,12 @@ mod on_gcs {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn concurrent_workers_share_a_job_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_test(&GcsProviderHarness::start().await?, false).await
+        run_concurrent_workers_test(&GcsProviderHarness::shared().await?, false).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn concurrent_workers_share_a_job_behind_the_cache_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_concurrent_workers_test(&GcsProviderHarness::start().await?, true).await
+        run_concurrent_workers_test(&GcsProviderHarness::shared().await?, true).await
     }
 }

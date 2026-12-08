@@ -184,7 +184,7 @@ mod on_s3 {
     async fn wait_for_job_completion_returns_for_a_job_finished_by_an_earlier_pool_on_s3()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_wait_for_job_completion_after_a_restart(&S3ProviderHarness::start().await?).await
+        run_wait_for_job_completion_after_a_restart(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -197,7 +197,7 @@ mod on_azure {
     async fn wait_for_job_completion_returns_for_a_job_finished_by_an_earlier_pool_on_azure()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_wait_for_job_completion_after_a_restart(&AzureProviderHarness::start().await?).await
+        run_wait_for_job_completion_after_a_restart(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -210,7 +210,7 @@ mod on_gcs {
     async fn wait_for_job_completion_returns_for_a_job_finished_by_an_earlier_pool_on_gcs()
     -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_wait_for_job_completion_after_a_restart(&GcsProviderHarness::start().await?).await
+        run_wait_for_job_completion_after_a_restart(&GcsProviderHarness::shared().await?).await
     }
 }
 

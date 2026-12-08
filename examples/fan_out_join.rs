@@ -89,7 +89,7 @@ async fn plan_chunks(ctx: TaskContext) -> TaskResult {
 
 /// Processes one chunk and reports how much it handled.
 async fn process_chunk(ctx: TaskContext) -> TaskResult {
-    let input: ChunkInput = serde_json::from_slice(ctx.input())?;
+    let input: ChunkInput = serde_json::from_slice(ctx.task().get_input())?;
     tracing::info!(first_offset = input.first_offset, "processing chunk");
 
     tokio::time::sleep(Duration::from_millis(200)).await;

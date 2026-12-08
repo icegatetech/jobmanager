@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
 
 /// Decodes the model it was given and completes with a model of its own.
 async fn record_reading(ctx: TaskContext) -> TaskResult {
-    let reading: TaskInput = serde_json::from_slice(ctx.input())?;
+    let reading: TaskInput = serde_json::from_slice(ctx.task().get_input())?;
     tracing::info!(?reading, "decoded the model out of the task input");
 
     let recorded_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();

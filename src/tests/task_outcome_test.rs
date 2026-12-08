@@ -116,7 +116,7 @@ async fn deferred_outcome_leaves_resolution_to_the_executor() -> Result<(), Box<
         "outcome_deferred",
         task_definition(),
         task_fn(|ctx| async move {
-            let task_id = *ctx.id();
+            let task_id = *ctx.task().id();
             ctx.job().complete_task(&task_id, b"by executor".to_vec())?;
             Ok(TaskOutcome::Deferred)
         }),
@@ -144,7 +144,7 @@ async fn deferred_outcome_keeps_the_reason_an_executor_failed_its_task_with() ->
         "outcome_deferred_failed",
         task_definition().with_max_attempts(1),
         task_fn(|ctx| async move {
-            let task_id = *ctx.id();
+            let task_id = *ctx.task().id();
             ctx.job()
                 .fail_task(&task_id, "rejected by executor", TaskRetry::WhileBudgetLasts)?;
             Ok(TaskOutcome::Deferred)
@@ -351,7 +351,7 @@ async fn an_error_after_the_executor_completed_its_task_keeps_the_completed_resu
             let runs = Arc::clone(&runs_in_executor);
             async move {
                 runs.fetch_add(1, Ordering::SeqCst);
-                ctx.job().complete_task(ctx.id(), b"by executor".to_vec())?;
+                ctx.job().complete_task(ctx.task().id(), b"by executor".to_vec())?;
                 Err(Error::Other("failed after reporting its result".to_string()).into())
             }
         }),
@@ -389,7 +389,7 @@ async fn an_error_after_the_executor_failed_its_task_keeps_the_reason_it_gave() 
             async move {
                 runs.fetch_add(1, Ordering::SeqCst);
                 ctx.job()
-                    .fail_task(ctx.id(), "rejected by executor", TaskRetry::WhileBudgetLasts)?;
+                    .fail_task(ctx.task().id(), "rejected by executor", TaskRetry::WhileBudgetLasts)?;
                 Err(Error::Other("failed after refusing the task".to_string()).into())
             }
         }),

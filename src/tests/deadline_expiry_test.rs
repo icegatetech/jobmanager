@@ -124,7 +124,7 @@ mod on_s3 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn an_expired_deadline_hands_the_task_to_another_worker_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_task_deadline_expiry(&S3ProviderHarness::start().await?).await
+        run_task_deadline_expiry(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -136,7 +136,7 @@ mod on_azure {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn an_expired_deadline_hands_the_task_to_another_worker_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_task_deadline_expiry(&AzureProviderHarness::start().await?).await
+        run_task_deadline_expiry(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -148,6 +148,6 @@ mod on_gcs {
     #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn an_expired_deadline_hands_the_task_to_another_worker_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_task_deadline_expiry(&GcsProviderHarness::start().await?).await
+        run_task_deadline_expiry(&GcsProviderHarness::shared().await?).await
     }
 }

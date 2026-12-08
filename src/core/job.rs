@@ -7,12 +7,16 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::baggage::Baggage;
 use crate::core::error::{Error, JobError};
 use crate::core::task::{DependencyVerdict, SkipCause, TaskAvailability, TaskRefKind};
 use crate::core::task::{ImmutableTask, Task, TaskCode, TaskDefinition, TaskRef, TaskRetry, TaskStatus};
 use crate::execution::executor::TaskExecutor;
 
 /// Job identifier used to select a job definition and persisted state.
+///
+/// Not empty and holds no `/`: [`JobsManagerBuilder::build`](crate::JobsManagerBuilder::build)
+/// refuses any other code.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobCode(String);
@@ -20,16 +24,13 @@ pub struct JobCode(String);
 impl JobCode {
     /// Wraps a raw code as-is; nothing is validated here.
     ///
-    /// Emptiness and uniqueness are enforced later, by
+    /// That the code is not empty, holds no `/` and is unique is enforced later, by
     /// [`JobsManagerBuilder::build`](crate::JobsManagerBuilder::build).
     pub fn new(code: impl Into<String>) -> Self {
         Self(code.into())
     }
 
     /// Borrows the raw code.
-    ///
-    /// The code is used verbatim as a path segment of the job's state prefix in object storage,
-    /// so it must be a valid object-key component.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -56,7 +57,7 @@ impl From<&str> for JobCode {
 /// Job lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum JobStatus {
+pub enum JobStatus {
     /// New job created or new iteration started - tasks can be picked up for work.
     ///
     /// Entry state of every iteration. May move to `Running` or `Failed`.
@@ -863,6 +864,29 @@ impl Job {
         Ok(())
     }
 
+    /// Records `start_baggage` as what the latest start of `task_id` began its execution with.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::TaskNotFound`] if the job does not hold the task.
+    pub(crate) fn record_task_start_baggage(&mut self, task_id: &Uuid, start_baggage: Baggage) -> Result<(), JobError> {
+        Arc::make_mut(self.get_task_arc_mut(task_id)?).record_start_baggage(start_baggage);
+        Ok(())
+    }
+
+    /// Sets every entry of `baggage` in the baggage of the execution the latest start of `task_id`
+    /// began.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobError::TaskNotFound`] if the job does not hold the task, or
+    /// [`JobError::Baggage`] if the entries would pass the total limit, leaving the baggage as it
+    /// was.
+    pub(crate) fn extend_task_execution_baggage(&mut self, task_id: &Uuid, baggage: Baggage) -> Result<(), JobError> {
+        Arc::make_mut(self.get_task_arc_mut(task_id)?).extend_execution_baggage(baggage)?;
+        Ok(())
+    }
+
     /// Stores `output` as the result of `task_id` on behalf of `worker_id`.
     ///
     /// # Errors
@@ -1620,24 +1644,17 @@ impl Job {
             .collect()
     }
 
-    /// The dependency that makes `task` unreachable, if any, and the cause it hands down. A failure
-    /// outranks a decision, so the scan reads every dependency rather than stopping at the first
-    /// hit.
+    /// The dependency of this job that makes `task` unreachable, if any, and the cause it hands down.
     fn find_unreachable_dependency_of(&self, task: &Task, now: DateTime<Utc>) -> Option<UnreachableTask> {
-        task.depends_on()
-            .iter()
-            .filter_map(|dependency_id| {
-                let dependency = self.tasks_by_id.get(dependency_id)?;
-                match task.judge_dependency(dependency, now) {
-                    DependencyVerdict::Skipped(cause) => Some(UnreachableTask {
-                        task_id: *task.id(),
-                        cause,
-                        dependency_id: *dependency_id,
-                    }),
-                    DependencyVerdict::Unblocked | DependencyVerdict::Blocked => None,
-                }
-            })
-            .max_by_key(|unreachable| unreachable.cause.carries_failure())
+        task.find_unreachable_dependency(
+            |dependency_id| self.tasks_by_id.get(dependency_id).map(AsRef::as_ref),
+            now,
+        )
+        .map(|(dependency_id, cause)| UnreachableTask {
+            task_id: *task.id(),
+            cause,
+            dependency_id,
+        })
     }
 
     /// Whether every dependency of `task` has settled in a way `task` accepts.
@@ -1693,6 +1710,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::core::baggage::Baggage;
     use crate::core::task::DependencyTolerance;
     use crate::core::task::TaskRef;
     use crate::core::task::{DEFAULT_MAX_ATTEMPTS, FAILED_TASK_RETRY_PAUSE, RestoredTask};
@@ -1809,6 +1827,8 @@ mod tests {
             retry: TaskRetry::WhileBudgetLasts,
             tolerance: DependencyTolerance::default(),
             depends_on: Vec::new(),
+            definition_baggage: Baggage::new(),
+            execution_baggage: Baggage::new(),
         }
     }
 
@@ -4597,6 +4617,55 @@ mod tests {
         assert_eq!(merged_task.attempt(), 1);
     }
 
+    /// The start baggage is on the worker's copy only, so the merge carrying the started task onto
+    /// the stored state is what saves it when the write of the start conflicts: a conflict that is
+    /// merged loses the task to nobody, and only a lost task drops what its hook returned.
+    ///
+    /// Checked by breaking it: carrying over only the fields of the start - status, owner, moments
+    /// and attempt - instead of the worker's task leaves the execution baggage empty.
+    #[test]
+    fn merge_with_picked_task_keeps_the_start_baggage() {
+        let task_id = Uuid::from_u128(1055);
+        let worker_id = Uuid::from_u128(1056);
+        let mut definition_baggage = Baggage::new();
+        definition_baggage.insert("partition", "p").unwrap();
+        let mut saved_job = restore_job(
+            Uuid::from_u128(1057),
+            JobStatus::Started,
+            vec![Task::restore(RestoredTask {
+                id: task_id,
+                definition_baggage: definition_baggage.clone(),
+                ..restored_task_fields()
+            })],
+            1,
+            None,
+            None,
+            Uuid::from_u128(1058),
+            None,
+            None,
+            None,
+            HashMap::new(),
+        );
+        let mut worker_job = saved_job.clone();
+        assert_eq!(
+            worker_job.pick_task_to_execute(&worker_id).unwrap(),
+            TaskPickup::Ready(task_id)
+        );
+        worker_job.start_task(&task_id, worker_id).unwrap();
+        let mut start_baggage = Baggage::new();
+        start_baggage.insert("started", "t/1").unwrap();
+        worker_job.record_task_start_baggage(&task_id, start_baggage.clone()).unwrap();
+
+        saved_job.merge_with_picked_task(&worker_job, &worker_id, &task_id).unwrap();
+
+        let merged_task = saved_job.find_task(&task_id).unwrap();
+        assert_eq!(merged_task.execution_baggage(), &start_baggage);
+        assert_eq!(merged_task.definition_baggage(), &definition_baggage);
+        assert!(matches!(merged_task.status(), TaskStatus::Started));
+        assert_eq!(merged_task.processing_by_worker(), Some(worker_id));
+        assert_eq!(merged_task.attempt(), 1);
+    }
+
     #[test]
     fn test_merge_with_picked_task_worker_mismatch() {
         let task_id = Uuid::from_u128(1060);
@@ -5485,6 +5554,36 @@ mod tests {
 
         job.merge_with_processed_task(&worker_job, &worker_id, &task_id).unwrap();
         assert_eq!(job.next_start_at(), Some(saved_next_start_at));
+    }
+
+    /// What the executor adds to its execution's baggage is on the worker's copy only, so the merge
+    /// carrying the processed task onto the stored state is what saves it when the write conflicts.
+    #[test]
+    fn merge_with_processed_task_keeps_the_execution_baggage() {
+        let task_id = Uuid::from_u128(1360);
+        let mut stored_job = running_job(vec![Task::restore(RestoredTask {
+            id: task_id,
+            status: TaskStatus::Started,
+            processing_by_worker: Some(WORKER_ID),
+            started_at: Some(Utc::now()),
+            deadline_at: Some(Utc::now() + Duration::seconds(60)),
+            attempt: 1,
+            ..restored_task_fields()
+        })]);
+        let mut worker_job = stored_job.clone();
+        let mut expected_baggage = Baggage::new();
+        expected_baggage.insert("k", "v").unwrap();
+        worker_job
+            .extend_task_execution_baggage(&task_id, expected_baggage.clone())
+            .unwrap();
+        worker_job.complete_task(&task_id, Vec::new(), WORKER_ID).unwrap();
+
+        stored_job.merge_with_processed_task(&worker_job, &WORKER_ID, &task_id).unwrap();
+
+        assert_eq!(
+            stored_job.find_task(&task_id).unwrap().execution_baggage(),
+            &expected_baggage
+        );
     }
 
     /// The boundary of the rule that leaves a lost race's verdict behind: it is left behind so the

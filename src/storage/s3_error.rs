@@ -9,7 +9,11 @@
 
 use std::fmt::Write as _;
 
-use aws_sdk_s3::{error::SdkError, primitives::ByteStreamError, types::Error as ObjectDeleteError};
+use aws_sdk_s3::{
+    error::{ProvideErrorMetadata, SdkError},
+    primitives::ByteStreamError,
+    types::Error as ObjectDeleteError,
+};
 use tracing::warn;
 
 use crate::storage::StorageError;
@@ -56,7 +60,7 @@ impl<E> S3Failure<E> {
     }
 }
 
-impl<E: std::fmt::Debug> ProviderError for S3Failure<E> {
+impl<E: ProvideErrorMetadata + std::fmt::Debug> ProviderError for S3Failure<E> {
     /// A body that stopped arriving is not retryable: the request was answered, and repeating it
     /// spends an attempt the caller's budget owes to failures a repetition can clear.
     fn into_storage_error(self) -> StorageError {
@@ -101,11 +105,16 @@ impl<E: std::fmt::Debug> ProviderError for S3Failure<E> {
 /// The mapping exists so that [`StorageError::is_retryable`] can answer for an S3 backend: a status
 /// the store itself will clear (`429`, `5xx`, a timeout, a dropped connection) becomes a retryable
 /// variant, and everything else becomes one that is not.
-pub(crate) fn map_s3_error<E: std::fmt::Debug>(err: &SdkError<E>) -> StorageError {
+pub(crate) fn map_s3_error<E: ProvideErrorMetadata + std::fmt::Debug>(err: &SdkError<E>) -> StorageError {
     // TODO(med): add job context to errors
     match err {
         SdkError::ServiceError(service_err) => {
             let status = service_err.raw().status().as_u16();
+            // A `404` names the bucket or the key alike; only the code tells a removed bucket from a
+            // state object cleanup deleted.
+            if status == 404 && service_err.err().code() == Some("NoSuchBucket") {
+                return StorageError::ContainerNotFound(format!("S3 SDK error: {err}"));
+            }
             match classify_http_status(status, format!("S3 SDK error: {err}")) {
                 HttpOutcome::Failed(error) => error,
                 // Arriving here means a caller that issued a conditional request does not read its

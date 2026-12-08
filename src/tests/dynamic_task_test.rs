@@ -158,7 +158,7 @@ mod on_s3 {
     #[tokio::test]
     async fn tasks_created_at_runtime_keep_their_dependencies_on_s3() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_dynamic_task_creation(&S3ProviderHarness::start().await?).await
+        run_dynamic_task_creation(&S3ProviderHarness::shared().await?).await
     }
 }
 
@@ -170,7 +170,7 @@ mod on_azure {
     #[tokio::test]
     async fn tasks_created_at_runtime_keep_their_dependencies_on_azure() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_dynamic_task_creation(&AzureProviderHarness::start().await?).await
+        run_dynamic_task_creation(&AzureProviderHarness::shared().await?).await
     }
 }
 
@@ -182,6 +182,6 @@ mod on_gcs {
     #[tokio::test]
     async fn tasks_created_at_runtime_keep_their_dependencies_on_gcs() -> Result<(), Box<dyn std::error::Error>> {
         crate::tests::common::init_tracing();
-        run_dynamic_task_creation(&GcsProviderHarness::start().await?).await
+        run_dynamic_task_creation(&GcsProviderHarness::shared().await?).await
     }
 }

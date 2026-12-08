@@ -8,6 +8,7 @@ use crate::execution::executor::TaskExecutor;
 use crate::execution::job_cleaner::JobCleanerConfig;
 use crate::execution::jobs_manager::{JobsManager, JobsManagerConfig};
 use crate::execution::scheduler::PollSchedulerConfig;
+use crate::execution::task_hook::TaskHook;
 use crate::infra::metrics::{MetricsSink, NoopMetrics};
 use crate::infra::retrier::RetrierConfig;
 #[cfg(feature = "storage-azure")]
@@ -176,6 +177,7 @@ pub struct JobsManagerBuilder {
     retrier_config: Option<RetrierConfig>,
     cleaner_config: JobCleanerConfig,
     metrics: Arc<dyn MetricsSink>,
+    task_hook: Option<Arc<dyn TaskHook>>,
 }
 
 impl Default for JobsManagerBuilder {
@@ -199,6 +201,7 @@ impl JobsManagerBuilder {
             retrier_config: None,
             cleaner_config: defaults.cleaner_config,
             metrics: Arc::new(NoopMetrics),
+            task_hook: defaults.task_hook,
         }
     }
 
@@ -258,6 +261,15 @@ impl JobsManagerBuilder {
     #[must_use]
     pub fn metrics(mut self, sink: Arc<dyn MetricsSink>) -> Self {
         self.metrics = sink;
+        self
+    }
+
+    /// Has every task start save what `hook` returns as the start of its execution's baggage; see
+    /// [`TaskHook`] for when it is asked and what becomes of the entries. Without one, a
+    /// start saves none.
+    #[must_use]
+    pub fn task_hook(mut self, hook: Arc<dyn TaskHook>) -> Self {
+        self.task_hook = Some(hook);
         self
     }
 
@@ -352,10 +364,11 @@ impl JobsManagerBuilder {
     /// # Errors
     ///
     /// Returns [`Error::Other`] if no storage backend was chosen, if the chosen backend cannot be
-    /// constructed, if no job was added, if a job carries an empty code, if a job has no initial
-    /// task, if two jobs share a code, if a task definition cannot produce a legal task, if one
-    /// code carries two different executors, if a dependency names a task outside its own job, if a
-    /// dependency names a task created at runtime, or if the declared dependencies form a cycle.
+    /// constructed, if no job was added, if a job carries an empty code or one holding a `/`, if a
+    /// job has no initial task, if two jobs share a code, if a task definition cannot produce a
+    /// legal task, if one code carries two different executors, if a dependency names a task
+    /// outside its own job, if a dependency names a task created at runtime, or if the declared
+    /// dependencies form a cycle.
     ///
     /// The settings the `const` setters accept without looking at them are validated here too, so
     /// it also returns [`Error::Other`] for [`Self::workers`] of 0, a [`Self::poll_interval`] of
@@ -386,6 +399,7 @@ impl JobsManagerBuilder {
             )?,
             retrier_config: self.retrier_config.unwrap_or_default(),
             cleaner_config: self.cleaner_config,
+            task_hook: self.task_hook,
         };
         JobsManager::new(storage, config, registry, self.metrics)
     }
@@ -481,7 +495,9 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
+    use crate::core::baggage::Baggage;
     use crate::execution::executor::{TaskOutcome, task_fn};
+    use crate::execution::task_hook::TaskStartContext;
 
     fn noop_executor() -> Arc<dyn TaskExecutor> {
         task_fn(|_ctx| async { Ok(TaskOutcome::empty()) })
@@ -770,6 +786,30 @@ mod tests {
         assert!(error.to_string().contains("job code cannot be empty"), "got: {error}");
     }
 
+    /// A code is one segment of the keys its job's state is stored under, so a `/` in it would put
+    /// that state below the prefix of another job. The same job under a code without one builds,
+    /// which is what makes the slash the reason for the refusal.
+    #[tokio::test]
+    async fn build_rejects_a_job_whose_code_holds_a_slash() {
+        let build_job = |code: &'static str| {
+            JobsManagerBuilder::new()
+                .in_memory()
+                .job(code, |j| {
+                    j.add_task(task("t"), noop_executor());
+                })
+                .build()
+        };
+        build_job("job_a").await.expect("the job under a code without a '/' must build");
+
+        let error = build_job("job/a")
+            .await
+            .err()
+            .expect("a job whose code holds a '/' must not build");
+
+        assert!(matches!(error, Error::Other(_)), "got: {error:?}");
+        assert!(!error.is_retryable());
+    }
+
     #[tokio::test]
     async fn build_rejects_a_job_that_may_never_iterate() {
         let error = JobsManagerBuilder::new()
@@ -856,6 +896,102 @@ mod tests {
         }
 
         handle.shutdown().await?;
+        Ok(())
+    }
+
+    /// Counts the starts it is asked by and returns no entry.
+    #[derive(Default)]
+    struct StartCountingHook {
+        starts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TaskHook for StartCountingHook {
+        fn collect_start_baggage(&self, _task: &TaskStartContext<'_>) -> Baggage {
+            self.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Baggage::new()
+        }
+    }
+
+    /// The hook reaches the workers only through `build`, which the stored-state cases skip by
+    /// assembling their pool themselves; what a start saves from it is asserted in
+    /// `task_baggage_test`.
+    #[tokio::test]
+    async fn a_task_hook_set_on_the_builder_is_asked_by_each_start() -> Result<(), Box<dyn std::error::Error>> {
+        let hook = Arc::new(StartCountingHook::default());
+        let manager = JobsManagerBuilder::new()
+            .in_memory()
+            .poll_interval(Duration::from_millis(10))
+            .task_hook(Arc::clone(&hook) as Arc<dyn TaskHook>)
+            .job("j", |j| {
+                j.max_iterations(1);
+                j.add_task(task("a"), noop_executor());
+                j.add_task(task("b"), noop_executor());
+            })
+            .build()
+            .await?;
+
+        let handle = manager.start()?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            handle.wait_for_job_completion(&JobCode::new("j")),
+        )
+        .await??;
+        handle.shutdown().await?;
+
+        assert_eq!(hook.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct StartNamingHook {
+        named_starts: parking_lot::Mutex<Vec<(JobCode, TaskCode, u64)>>,
+    }
+
+    impl TaskHook for StartNamingHook {
+        fn collect_start_baggage(&self, task: &TaskStartContext<'_>) -> Baggage {
+            self.named_starts
+                .lock()
+                .push((task.job_code().clone(), task.task_code().clone(), task.job_iter_num()));
+            Baggage::new()
+        }
+    }
+
+    /// The hook is told the iteration a start belongs to. The job runs two iterations, so a context
+    /// answering with one fixed number cannot pass.
+    ///
+    /// Checked by breaking it: building the start context with iteration `1` in place of
+    /// `job.iter_num()` in `Worker::start_task_in_iteration`.
+    #[tokio::test]
+    async fn a_task_hook_is_told_the_iteration_each_start_belongs_to() -> Result<(), Box<dyn std::error::Error>> {
+        let hook = Arc::new(StartNamingHook::default());
+        let manager = JobsManagerBuilder::new()
+            .in_memory()
+            .poll_interval(Duration::from_millis(10))
+            .task_hook(Arc::clone(&hook) as Arc<dyn TaskHook>)
+            .job("j", |job| {
+                job.max_iterations(2);
+                job.add_task(task("naming"), noop_executor());
+            })
+            .build()
+            .await?;
+
+        let handle = manager.start()?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            handle.wait_for_job_completion(&JobCode::new("j")),
+        )
+        .await??;
+        handle.shutdown().await?;
+
+        let mut named_starts = hook.named_starts.lock().clone();
+        named_starts.sort_by_key(|(_, _, iter_num)| *iter_num);
+        assert_eq!(
+            named_starts,
+            vec![
+                (JobCode::new("j"), TaskCode::new("naming"), 1),
+                (JobCode::new("j"), TaskCode::new("naming"), 2),
+            ]
+        );
         Ok(())
     }
 

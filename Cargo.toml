@@ -1,6 +1,6 @@
 [package]
 name = "jobmanager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94.1"
 authors = ["IceGate Tech"]
@@ -140,6 +140,10 @@ name = "struct_executor"
 required-features = ["storage-s3"]
 
 [[example]]
+name = "task_baggage"
+required-features = ["storage-s3"]
+
+[[example]]
 name = "terminal_failure"
 required-features = ["storage-s3"]
 
@@ -201,8 +205,9 @@ serde_json = "1"
 ciborium = "0.2"
 
 # Metrics. The SDK is deliberately absent: the crate records into a `Meter` the caller owns and
-# never builds a provider itself.
-opentelemetry = { version = "0.32.0", features = ["metrics"], optional = true }
+# never builds a provider itself. Default features are off, so a consumer selecting `metrics-otel`
+# compiles the metrics API and nothing else of the crate.
+opentelemetry = { version = "0.32.0", default-features = false, features = ["metrics"], optional = true }
 
 # Utilities
 uuid = { version = "1.19", features = ["v7", "v4", "serde"] }

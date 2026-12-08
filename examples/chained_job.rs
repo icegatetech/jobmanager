@@ -11,7 +11,7 @@ use jobmanager::prelude::*;
 /// Builds an executor that logs its start and finish, so the run order is visible in the log.
 fn step(name: &'static str) -> std::sync::Arc<dyn TaskExecutor> {
     task_fn(move |ctx| async move {
-        tracing::info!("[{}] Started, task_id: {}", name, ctx.id());
+        tracing::info!("[{}] Started, task_id: {}", name, ctx.task().id());
         tokio::time::sleep(Duration::from_millis(200)).await;
         tracing::info!("[{}] Finished.", name);
         Ok(().into())

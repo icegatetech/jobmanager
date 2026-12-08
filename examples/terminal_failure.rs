@@ -65,7 +65,7 @@ async fn main() -> Result<()> {
 /// changes that.
 fn decode_input(ctx: &TaskContext, executions: &Arc<AtomicU32>) -> TaskOutcome {
     let execution = executions.fetch_add(1, Ordering::SeqCst) + 1;
-    let input = String::from_utf8_lossy(ctx.input()).to_string();
+    let input = String::from_utf8_lossy(ctx.task().get_input()).to_string();
     tracing::warn!(
         execution,
         attempt = ctx.task().attempts(),
